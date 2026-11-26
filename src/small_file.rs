@@ -53,12 +53,13 @@ mod tests {
 
 	#[test]
 	fn reads_up_to_the_buffer_and_refuses_a_file_that_fills_it() -> TestResult {
-		let longest: String = "a".repeat(SMALL_FILE_MAX - 1);
+		let fill: [u8; SMALL_FILE_MAX - 1] = [b'a'; SMALL_FILE_MAX - 1];
+		let longest: &str = str::from_utf8(&fill).map_err(|err| return err.to_string())?;
 		let mut buf: SmallBuf = [0; SMALL_FILE_MAX];
 		assert_eq!(kind_or_text(format!("{longest}b").as_bytes(), &mut buf)?, Err(ErrorKind::FileTooLarge));
 		assert_eq!(kind_or_text(format!("{longest}{longest}").as_bytes(), &mut buf)?, Err(ErrorKind::FileTooLarge));
 		assert_eq!(kind_or_text(b"", &mut buf)?, Ok(""));
-		assert_eq!(kind_or_text(longest.as_bytes(), &mut buf)?, Ok(longest.as_str()));
+		assert_eq!(kind_or_text(longest.as_bytes(), &mut buf)?, Ok(longest));
 		return Ok(());
 	}
 

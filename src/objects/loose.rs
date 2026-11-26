@@ -6,10 +6,9 @@ use std::path::{Path, PathBuf};
 
 use arrayvec::ArrayString;
 
-use super::kind::ObjectKind;
+use super::kind::{Header, ObjectKind};
 use super::oid::{Oid, OID_HEX_LEN};
 use super::zlib::{inflate, inflate_exact_append, Fill, InflateError, Input};
-use super::Header;
 use crate::error::{Miss, MissReason};
 
 // "commit " plus 20 digits of a u64 plus the NUL fit with room to spare.

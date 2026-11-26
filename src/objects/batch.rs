@@ -2,7 +2,8 @@
 
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 
-use super::{Header, Object, ObjectKind, Oid};
+use super::kind::{Header, Object, ObjectKind};
+use super::oid::Oid;
 use crate::span::Span;
 
 /// One object of an [`Objects`] batch, its body borrowed from the batch. `body` is `None` over the caller's cap.
@@ -21,11 +22,14 @@ impl ObjectRef<'_> {
 	}
 }
 
+/// One asked object: `None` when absent, else its header and its body's span (`None` over the cap).
+pub(crate) type Slot = Option<(Header, Option<Span>)>;
+
 /// Objects as `git cat-file --batch` prints them, in the order asked. `None` for an object that git reports as absent.
 #[derive(Clone, Default)]
 pub struct Objects {
 	buf: Vec<u8>,
-	slots: Vec<Option<(Header, Option<Span>)>>,
+	slots: Vec<Slot>,
 }
 
 impl Objects {
@@ -35,7 +39,7 @@ impl Objects {
 	}
 
 	/// The batch over `buf`, git's output, with each slot's body a span of it.
-	pub(crate) const fn from_parts(buf: Vec<u8>, slots: Vec<Option<(Header, Option<Span>)>>) -> Self {
+	pub(crate) const fn from_parts(buf: Vec<u8>, slots: Vec<Slot>) -> Self {
 		return Self { buf, slots };
 	}
 
@@ -191,6 +195,8 @@ impl Debug for TreeEntries {
 
 #[cfg(test)]
 mod tests {
+	use arrayvec::ArrayVec;
+
 	use super::{ObjectRef, Objects, TreeEntries, TreeEntry, TreeHead};
 	use crate::objects::{Header, Object, ObjectKind, Oid};
 	use crate::span::Span;
@@ -211,7 +217,7 @@ mod tests {
 		assert_eq!(batch.get(1).map(ObjectRef::to_object), Some(Object { kind: ObjectKind::Blob, size: 2, body: None }));
 		assert_eq!((batch.get(2), batch.get(3)), (None, None), "missing, then past the end");
 		assert!(batch.iter().rev().map(|object| return object.is_some()).eq([false, true, true]), "back to front");
-		assert_eq!(format!("{batch:?}"), format!("{:?}", batch.iter().collect::<Vec<Option<ObjectRef<'_>>>>()));
+		assert_eq!(format!("{batch:?}"), format!("{:?}", batch.iter().collect::<ArrayVec<Option<ObjectRef<'_>>, 3>>()));
 	}
 
 	// Equality compares objects, not buffers: junk before a body changes nothing, a different body does.
@@ -245,11 +251,10 @@ mod tests {
 		let mut entries: TreeEntries = TreeEntries::default();
 		[(tree, "a"), (blob, "a.c"), (blob, "a.c"), (blob, "a-b")].iter().for_each(|&(head, path)| entries.push(head, path));
 		entries.sort_and_dedup();
-		let paths: Vec<&str> = entries.iter().map(|entry: TreeEntry<'_>| return entry.path).collect();
-		assert_eq!(paths, ["a-b", "a.c", "a"], "'-' and '.' sort before '/'");
+		assert!(entries.iter().map(|entry: TreeEntry<'_>| return entry.path).eq(["a-b", "a.c", "a"]), "'-' and '.' sort before '/': {entries:?}");
 		assert_eq!((entries.len(), entries.is_empty(), TreeEntries::default().is_empty()), (3, false, true));
 		assert_eq!((entries.get(2), entries.get(3)), (Some(tree.with_path("a")), None));
-		assert_eq!(format!("{entries:?}"), format!("{:?}", entries.iter().collect::<Vec<TreeEntry<'_>>>()));
+		assert_eq!(format!("{entries:?}"), format!("{:?}", entries.iter().collect::<ArrayVec<TreeEntry<'_>, 3>>()));
 		return Ok(());
 	}
 }

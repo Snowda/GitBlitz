@@ -9,12 +9,11 @@ use arrayvec::ArrayVec;
 
 use super::delta::{self, Sizes, HEADER_MAX};
 use super::idx::Idx;
-use super::kind::ObjectKind;
+use super::kind::{Header, Object, ObjectKind};
 use super::loose::{self, Loose};
 use super::oid::Oid;
 use super::pack::{EntryKind, Pack};
 use super::zlib::{inflate, inflate_exact_append, Fill, InflateError, Input};
-use super::{Header, Object};
 use crate::error::{Miss, MissReason};
 
 const PACK_DIR: &str = "pack";

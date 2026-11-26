@@ -62,7 +62,7 @@ pub fn common_dir(git_dir: &Path) -> Result<PathBuf, Miss> {
 fn files_backend(common: &Path) -> Result<RepoConfig, Miss> {
 	let path: PathBuf = common.join(CONFIG_FILE);
 	let config: RepoConfig = config::read(&path)?.ok_or_else(|| return Miss::new(&path, MissReason::Io(ErrorKind::NotFound)))?;
-	if config.ref_storage {
+	if config.has_ref_storage {
 		return Err(Miss::new(&path, MissReason::Reftable));
 	}
 	return Ok(config);
@@ -81,7 +81,7 @@ fn branch_oid(common: &Path, refname: &str, format: ObjectFormat) -> Result<OidH
 
 fn packed_oid(common: &Path, refname: &str, loose: &Path, format: ObjectFormat) -> Result<OidHex, Miss> {
 	let path: PathBuf = common.join(PACKED_REFS_FILE);
-	let found = scan_text_lines(&path, |line: &str| {
+	let found: Result<Option<Result<OidHex, Miss>>, IoError> = scan_text_lines(&path, |line: &str| {
 		return packed_entry(line, refname).map_or(ControlFlow::Continue(()), |hex: &str| return ControlFlow::Break(oid(&path, hex, format)));
 	});
 	return match found {
@@ -129,31 +129,35 @@ mod tests {
 	use std::io::ErrorKind;
 	use std::path::{Path, PathBuf};
 
-	use super::{common_dir, is_plain_branch, oid, packed_entry, read_head};
-	use crate::error::MissReason;
+	use arrayvec::ArrayString;
+	use tempfile::TempDir;
+
+	use super::{common_dir, is_plain_branch, oid, packed_entry, read_head, OidHex};
+	use crate::error::{Miss, MissReason};
 	use crate::object_format::ObjectFormat;
-	use crate::testrepo::{commit, expect_err, git, new_repo, rev, TestResult};
+	use crate::testrepo::{commit, expect_err, git, new_repo, rev, stack_fmt, TestResult, STACK_TEXT_MAX};
 
 	const A: &str = "0123456789abcdef0123456789abcdef01234567";
 
 	#[test]
-	fn packed_entry_skips_header_and_peeled_lines() {
-		let entry: String = format!("{A} refs/heads/main");
+	fn packed_entry_skips_header_and_peeled_lines() -> TestResult {
+		let entry: ArrayString<STACK_TEXT_MAX> = stack_fmt(format_args!("{A} refs/heads/main"))?;
 		assert_eq!(packed_entry(&entry, "refs/heads/main"), Some(A));
 		assert_eq!(packed_entry(&entry, "refs/heads/other"), None);
-		assert_eq!(packed_entry(&format!("^{A} refs/heads/main"), "refs/heads/main"), None);
+		assert_eq!(packed_entry(&stack_fmt(format_args!("^{A} refs/heads/main"))?, "refs/heads/main"), None);
 		assert_eq!(packed_entry("# pack-refs with: refs/heads/main", "with:"), None, "the header is no entry");
+		return Ok(());
 	}
 
 	// With no loose ref left, the oid comes from the packed-refs that `git pack-refs` writes.
 	#[test]
 	fn a_packed_branch_reads_its_oid() -> TestResult {
-		let repo = new_repo()?;
+		let repo: TempDir = new_repo()?;
 		commit(repo.path(), "one")?;
 		git(repo.path(), &["pack-refs", "--all"])?;
 		let heads: usize = fs::read_dir(repo.path().join(".git/refs/heads")).map_err(|err| format!("{err:?}"))?.count();
 		assert_eq!(heads, 0, "pack-refs pruned the loose branch");
-		let got = read_head(repo.path()).map_err(|err| format!("read_head: {err:?}"))?;
+		let got: OidHex = read_head(repo.path()).map_err(|err| format!("read_head: {err:?}"))?;
 		assert_eq!(got.as_str(), rev(repo.path(), "HEAD")?.as_str());
 		return Ok(());
 	}
@@ -161,14 +165,14 @@ mod tests {
 	// A packed-refs that is not UTF-8 anywhere is an I/O miss, as `read_to_string` made it.
 	#[test]
 	fn non_utf8_packed_refs_is_an_io_miss() -> TestResult {
-		let repo = new_repo()?;
+		let repo: TempDir = new_repo()?;
 		commit(repo.path(), "one")?;
 		git(repo.path(), &["pack-refs", "--all"])?;
 		let packed: PathBuf = repo.path().join(".git/packed-refs");
 		let mut bytes: Vec<u8> = fs::read(&packed).map_err(|err| format!("read packed-refs: {err:?}"))?;
 		bytes.extend_from_slice(b"0000000000000000000000000000000000000000 refs/tags/caf\xe9\n");
 		fs::write(&packed, bytes).map_err(|err| format!("write packed-refs: {err:?}"))?;
-		let miss = read_head(repo.path()).err();
+		let miss: Option<Miss> = read_head(repo.path()).err();
 		assert_eq!(miss.map(|m| return m.reason), Some(MissReason::Io(ErrorKind::InvalidData)));
 		return Ok(());
 	}
@@ -176,13 +180,13 @@ mod tests {
 	#[test]
 	fn oid_accepts_only_40_lowercase_hex() -> TestResult {
 		let path: &Path = Path::new("x");
-		let got_oid = oid(path, A, ObjectFormat::Sha1).map_err(|err| format!("oid(path, A): {err:?}"))?;
+		let got_oid: OidHex = oid(path, A, ObjectFormat::Sha1).map_err(|err| format!("oid(path, A): {err:?}"))?;
 		assert_eq!(got_oid.as_str(), A);
-		let got_oid_2 = expect_err(oid(path, &A.to_uppercase(), ObjectFormat::Sha1), "oid(path, &A.to_uppercase())")?;
+		let got_oid_2: Miss = expect_err(oid(path, &A.to_uppercase(), ObjectFormat::Sha1), "oid(path, &A.to_uppercase())")?;
 		assert_eq!(got_oid_2.reason, MissReason::Malformed);
-		let got_oid_3 = expect_err(oid(path, &A[1..], ObjectFormat::Sha1), "oid(path, &A[1..])")?;
+		let got_oid_3: Miss = expect_err(oid(path, &A[1..], ObjectFormat::Sha1), "oid(path, &A[1..])")?;
 		assert_eq!(got_oid_3.reason, MissReason::Malformed);
-		let got_oid_4 = expect_err(oid(path, &format!("{A}{A}")[..64], ObjectFormat::Sha1), "oid(path, 64 digits)")?;
+		let got_oid_4: Miss = expect_err(oid(path, &format!("{A}{A}")[..64], ObjectFormat::Sha1), "oid(path, 64 digits)")?;
 		assert_eq!(got_oid_4.reason, MissReason::Malformed);
 		return Ok(());
 	}
@@ -191,10 +195,10 @@ mod tests {
 	#[test]
 	fn a_sha256_oid_is_64_lowercase_hex() -> TestResult {
 		let path: &Path = Path::new("x");
-		let mut long: String = format!("{A}{A}");
+		let mut long: ArrayString<STACK_TEXT_MAX> = stack_fmt(format_args!("{A}{A}"))?;
 		long.truncate(64);
-		let got = oid(path, &long, ObjectFormat::Sha256).map_err(|err| format!("oid(path, 64 digits): {err:?}"))?;
-		assert_eq!(got.as_str(), long);
+		let got: OidHex = oid(path, &long, ObjectFormat::Sha256).map_err(|err| format!("oid(path, 64 digits): {err:?}"))?;
+		assert_eq!(got.as_str(), long.as_str());
 		assert_eq!(expect_err(oid(path, A, ObjectFormat::Sha256), "oid(path, A)")?.reason, MissReason::Malformed);
 		return Ok(());
 	}
@@ -220,20 +224,20 @@ mod tests {
 
 	#[test]
 	fn empty_commondir_is_malformed() -> TestResult {
-		let repo = new_repo()?;
+		let repo: TempDir = new_repo()?;
 		let git_dir: PathBuf = repo.path().join(".git");
 		fs::write(git_dir.join("commondir"), "\n").map_err(|err| format!("write commondir: {err:?}"))?;
-		let got_common_dir = expect_err(common_dir(&git_dir), "common_dir(&git_dir)")?;
+		let got_common_dir: Miss = expect_err(common_dir(&git_dir), "common_dir(&git_dir)")?;
 		assert_eq!(got_common_dir.reason, MissReason::Malformed);
 		return Ok(());
 	}
 
 	#[test]
 	fn head_on_a_non_branch_ref_is_unsupported() -> TestResult {
-		let repo = new_repo()?;
+		let repo: TempDir = new_repo()?;
 		commit(repo.path(), "one")?;
 		git(repo.path(), &["symbolic-ref", "HEAD", "refs/remotes/origin/main"])?;
-		let miss = expect_err(read_head(repo.path()), "read_head(repo.path())")?;
+		let miss: Miss = expect_err(read_head(repo.path()), "read_head(repo.path())")?;
 		assert_eq!(miss.reason, MissReason::UnsupportedRef);
 		assert!(miss.path.ends_with("HEAD"));
 		return Ok(());
@@ -241,11 +245,11 @@ mod tests {
 
 	#[test]
 	fn packed_refs_without_the_branch_is_unborn() -> TestResult {
-		let repo = new_repo()?;
+		let repo: TempDir = new_repo()?;
 		commit(repo.path(), "one")?;
 		git(repo.path(), &["pack-refs", "--all"])?;
 		git(repo.path(), &["symbolic-ref", "HEAD", "refs/heads/fresh"])?;
-		let got_read_head = expect_err(read_head(repo.path()), "read_head(repo.path())")?;
+		let got_read_head: Miss = expect_err(read_head(repo.path()), "read_head(repo.path())")?;
 		assert_eq!(got_read_head.reason, MissReason::Unborn);
 		return Ok(());
 	}
@@ -257,10 +261,10 @@ mod tests {
 	// A `commondir` that does not read as a file is an I/O miss, not a repo without one.
 	#[test]
 	fn a_commondir_directory_is_an_io_miss() -> TestResult {
-		let repo = new_repo()?;
+		let repo: TempDir = new_repo()?;
 		let git_dir: PathBuf = repo.path().join(".git");
 		fs::create_dir(git_dir.join("commondir")).map_err(|err| format!("mkdir commondir: {err:?}"))?;
-		let miss = common_dir(&git_dir).err();
+		let miss: Option<Miss> = common_dir(&git_dir).err();
 		assert!(miss.as_ref().is_some_and(|m| m.path.ends_with("commondir") && is_io_but_not_absent(m.reason)), "{miss:?}");
 		return Ok(());
 	}
@@ -268,19 +272,19 @@ mod tests {
 	// An unreadable `packed-refs` must not pass for an unborn branch.
 	#[test]
 	fn a_packed_refs_directory_is_an_io_miss_not_unborn() -> TestResult {
-		let repo = new_repo()?;
+		let repo: TempDir = new_repo()?;
 		fs::create_dir(repo.path().join(".git/packed-refs")).map_err(|err| format!("mkdir packed-refs: {err:?}"))?;
-		let miss = read_head(repo.path()).err();
+		let miss: Option<Miss> = read_head(repo.path()).err();
 		assert!(miss.as_ref().is_some_and(|m| m.path.ends_with("packed-refs") && is_io_but_not_absent(m.reason)), "{miss:?}");
 		return Ok(());
 	}
 
 	#[test]
 	fn missing_config_is_an_io_miss() -> TestResult {
-		let repo = new_repo()?;
+		let repo: TempDir = new_repo()?;
 		commit(repo.path(), "one")?;
 		fs::remove_file(repo.path().join(".git/config")).map_err(|err| format!("rm .git/config: {err:?}"))?;
-		let got_read_head_2 = expect_err(read_head(repo.path()), "read_head(repo.path())")?;
+		let got_read_head_2: Miss = expect_err(read_head(repo.path()), "read_head(repo.path())")?;
 		assert_eq!(got_read_head_2.reason, MissReason::Io(ErrorKind::NotFound));
 		return Ok(());
 	}

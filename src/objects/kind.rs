@@ -39,6 +39,21 @@ impl ObjectKind {
 	}
 }
 
+/// An object's type and size, as `git cat-file --batch-check` prints them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Header {
+	pub kind: ObjectKind,
+	pub size: u64,
+}
+
+/// An object as `git cat-file --batch` prints it. `body` is `None` when `size` is over the caller's cap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Object {
+	pub kind: ObjectKind,
+	pub size: u64,
+	pub body: Option<Vec<u8>>,
+}
+
 #[cfg(test)]
 mod tests {
 	use super::ObjectKind;
