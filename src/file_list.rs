@@ -68,13 +68,21 @@ impl FileList {
 		}
 	}
 
-	/// Keeps only the paths under `prefix`, each made relative to it; the buffer is not copied.
-	pub(crate) fn retain_under(&mut self, prefix: &str) {
+	/// Keeps only the paths under directory `dir`, each made relative to it. Each `\` in `dir` matches a `/`.
+	/// An empty `dir` keeps every path. The buffer is not copied.
+	pub(crate) fn retain_under(&mut self, dir: &str) {
+		if dir.is_empty() {
+			return;
+		}
+		let is_under = |path: &[u8]| -> bool {
+			let same = |(&p, &d): (&u8, &u8)| -> bool { return p == if d == b'\\' { b'/' } else { d } };
+			return path.get(dir.len()) == Some(&b'/') && path.iter().zip(dir.as_bytes()).all(same);
+		};
 		let text: &str = &self.text;
 		self.spans.retain_mut(|span: &mut Span| {
-			let is_under: bool = span.text(text).starts_with(prefix);
-			span.start += if is_under { prefix.len() } else { 0 };
-			return is_under;
+			let is_kept: bool = is_under(span.text(text).as_bytes());
+			span.start += if is_kept { dir.len() + 1 } else { 0 };
+			return is_kept;
 		});
 	}
 
@@ -152,10 +160,27 @@ mod tests {
 	#[test]
 	fn retain_under_keeps_the_subtree_relative_to_the_prefix() {
 		let mut files: FileList = FileList::from_nul_separated(String::from("sub/a.rs\0top.rs\0sub/deep/b.rs\0subway.rs\0"));
-		files.retain_under("sub/");
+		files.retain_under("sub");
 		assert_eq!(files, ["a.rs", "deep/b.rs"]);
 		files.retain_under("");
 		assert_eq!(files, ["a.rs", "deep/b.rs"], "an empty prefix keeps everything unchanged");
+	}
+
+	// The oracle is the old rule: `dir` with each `\` made `/`, then a `/`, as a string prefix.
+	#[test]
+	fn retain_under_matches_a_slashed_prefix() {
+		let text: &str = "sub/a\0sub\\a\0sub\0sub/deep/b\0subway/c\0s/u\0x\\y/z\0x/y/z\0";
+		for dir in ["", "sub", "sub/deep", "sub\\deep", "x\\y", "x/y", "su", "sub/a"] {
+			let prefix: String = if dir.is_empty() { String::new() } else { format!("{}/", dir.replace('\\', "/")) };
+			let mut files: FileList = FileList::from_nul_separated(String::from(text));
+			files.retain_under(dir);
+			let want = text.split('\0').filter(|p| return !p.is_empty()).filter_map(|p| return p.strip_prefix(prefix.as_str()));
+			assert!(files.texts().eq(want), "{dir:?}: {files:?}");
+		}
+		// A `\` in `dir` matches only a `/` in a path, so the path `x\y/z` is not under `x\y`.
+		let mut under: FileList = FileList::from_nul_separated(String::from(text));
+		under.retain_under("x\\y");
+		assert_eq!(under, ["z"]);
 	}
 
 	#[test]

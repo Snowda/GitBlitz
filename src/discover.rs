@@ -270,7 +270,8 @@ mod tests {
 	fn an_unreadable_gitfile_is_an_io_miss_at_the_gitfile() -> IoResult<()> {
 		let (_root, work, dot_git) = gitfile(b"gitdir: caf\xe9\n")?;
 		assert_eq!(read_git_dir(&work).err(), Some(Miss::new(&dot_git, MissReason::Io(ErrorKind::InvalidData))));
-		let long: Vec<u8> = [b"gitdir: ".as_slice(), &[b'a'; SMALL_FILE_MAX]].concat();
+		let mut long: [u8; 8 + SMALL_FILE_MAX] = [b'a'; 8 + SMALL_FILE_MAX];
+		long.get_mut(..8).unwrap_or_default().copy_from_slice(b"gitdir: ");
 		fs::write(&dot_git, long)?;
 		assert_eq!(read_git_dir(&work).err(), Some(Miss::new(&dot_git, MissReason::Io(ErrorKind::FileTooLarge))));
 		return Ok(());

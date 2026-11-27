@@ -114,16 +114,91 @@ pub fn trim_in_place(text: &mut String) {
 #[cfg(test)]
 mod tests {
 	use std::fs::OpenOptions;
-	use std::io::Write;
+	use std::io::{self, Read, Write};
 	use std::path::Path;
 
-	use super::{lossy, rev_parse, trim_in_place};
+	use super::{lossy, rev_parse, run_objects, trim_in_place, Failed};
 	use crate::env::GitEnv;
-	use crate::error::{Cause, Error, Miss, MissReason};
+	use crate::error::{Cause, Error, Miss, MissReason, Unparsed};
 	use crate::testrepo::{expect_err, new_repo, TestResult};
+
+	const HASH_STDIN: &[&str] = &["hash-object", "--stdin"];
 
 	fn miss() -> Miss {
 		return Miss::new(Path::new("probe"), MissReason::NotARepo);
+	}
+
+	// A reader that fails on its first read, so the stdin writer ends in an error.
+	struct Broken;
+
+	impl Read for Broken {
+		fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+			return Err(io::Error::other("broken reader"));
+		}
+	}
+
+	// `hello\n` is git's well-known sample blob; stdout keeps its newline.
+	#[test]
+	fn run_objects_feeds_stdin_and_returns_stdout_whole() -> TestResult {
+		let repo = new_repo()?;
+		assert_eq!(
+			run_objects(repo.path(), HASH_STDIN, [], &b"hello\n"[..], GitEnv::NONE).map_err(|failed| return format!("{}", failed.with(repo.path(), miss())))?,
+			b"ce013625030ba8dba906f756967f9e9ca394464a\n"
+		);
+		return Ok(());
+	}
+
+	#[test]
+	fn run_objects_passes_extra_args_after_args() -> TestResult {
+		let repo = new_repo()?;
+		assert_eq!(
+			run_objects(repo.path(), &["hash-object"], ["--stdin"], &b"hello\n"[..], GitEnv::NONE)
+				.map_err(|failed| return format!("{}", failed.with(repo.path(), miss())))?,
+			b"ce013625030ba8dba906f756967f9e9ca394464a\n"
+		);
+		return Ok(());
+	}
+
+	#[test]
+	fn run_objects_exit_failure_keeps_trimmed_stderr() -> TestResult {
+		let repo = new_repo()?;
+		let failed: Failed = expect_err(run_objects(repo.path(), &["cat-file", "-p", "nope"], [], io::empty(), GitEnv::NONE), "cat-file nope")?;
+		let Cause::Exit { status, stderr } = &failed.cause else {
+			return Err(format!("{}", failed.with(repo.path(), miss())));
+		};
+		assert!(!status.success());
+		assert!(stderr.starts_with("fatal"), "{stderr:?}");
+		assert_eq!(stderr.as_str(), stderr.trim(), "stderr not trimmed");
+		assert_eq!(failed.args, ["cat-file", "-p", "nope"]);
+		return Ok(());
+	}
+
+	#[test]
+	fn run_objects_in_a_missing_dir_is_a_spawn_failure() -> TestResult {
+		let repo = new_repo()?;
+		let failed: Failed = expect_err(run_objects(&repo.path().join("gone"), HASH_STDIN, [], io::empty(), GitEnv::NONE), "run_objects(gone)")?;
+		assert!(matches!(failed.cause, Cause::Spawn(_)), "{:?}", failed.cause);
+		return Ok(());
+	}
+
+	// git sees EOF and succeeds, so the writer's error is what fails the run.
+	#[test]
+	fn run_objects_stdin_error_after_git_succeeds_is_a_spawn_failure() -> TestResult {
+		let repo = new_repo()?;
+		let failed: Failed = expect_err(run_objects(repo.path(), HASH_STDIN, [], Broken, GitEnv::NONE), "run_objects(Broken)")?;
+		let Cause::Spawn(source) = &failed.cause else {
+			return Err(format!("{:?}", failed.cause));
+		};
+		assert_eq!(source.to_string(), "broken reader");
+		return Ok(());
+	}
+
+	#[test]
+	fn failed_unparsed_with_builds_the_error() {
+		let failed: Failed = Failed::unparsed(HASH_STDIN, Unparsed::Truncated);
+		let err: Error = failed.with(Path::new("repo"), miss());
+		assert!(matches!(&err.cause, Cause::Unparsed(text) if **text == Unparsed::Truncated), "{err:?}");
+		assert_eq!((err.dir.as_path(), err.args, err.miss.reason), (Path::new("repo"), HASH_STDIN, MissReason::NotARepo));
 	}
 
 	// The oracle is `str::trim`; the same buffer start shows that the text was not copied.

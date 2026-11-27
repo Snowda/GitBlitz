@@ -19,14 +19,14 @@ pub struct RepoConfig {
 	/// `extensions.objectFormat`.
 	pub object_format: ObjectFormat,
 	/// `core.ignoreCase`.
-	pub ignore_case: bool,
+	pub is_case_insensitive: bool,
 	/// Whether `refStorage` occurs anywhere in the file, in any case: deliberately broader than the key.
-	pub ref_storage: bool,
+	pub has_ref_storage: bool,
 }
 
 impl Default for RepoConfig {
 	fn default() -> Self {
-		return Self { object_format: ObjectFormat::Sha1, ignore_case: false, ref_storage: false };
+		return Self { object_format: ObjectFormat::Sha1, is_case_insensitive: false, has_ref_storage: false };
 	}
 }
 
@@ -48,7 +48,7 @@ struct Parser {
 impl Parser {
 	fn line(&mut self, raw: &[u8]) -> Result<(), MissReason> {
 		// No key spans lines, so a mention in some line is a mention in the file.
-		self.config.ref_storage |= mentions(raw, "refstorage");
+		self.config.has_ref_storage |= contains_any_case(raw, "refstorage");
 		let line = String::from_utf8_lossy(raw);
 		let mut rest: &str = line.trim();
 		if let Some(header) = rest.strip_prefix('[') {
@@ -113,7 +113,7 @@ impl RepoConfig {
 		};
 		let is = |name: &str| -> bool { return key.eq_ignore_ascii_case(name) };
 		match section {
-			Section::Core if is("ignorecase") => self.ignore_case = boolean(value)?,
+			Section::Core if is("ignorecase") => self.is_case_insensitive = boolean(value)?,
 			Section::Extensions if is("objectformat") => self.object_format = object_format(value)?,
 			_ => {}
 		}
@@ -155,7 +155,7 @@ fn uncommented(text: &str) -> &str {
 }
 
 // Whether `text` holds `key` in any ASCII case; `key` is lowercase.
-fn mentions(text: &[u8], key: &str) -> bool {
+fn contains_any_case(text: &[u8], key: &str) -> bool {
 	return text.windows(key.len()).any(|window: &[u8]| return window.eq_ignore_ascii_case(key.as_bytes()));
 }
 
@@ -166,7 +166,7 @@ mod tests {
 	use crate::object_format::ObjectFormat;
 
 	fn ignore_case(text: &str) -> Result<bool, MissReason> {
-		return RepoConfig::parse(text.as_bytes()).map(|c: RepoConfig| return c.ignore_case);
+		return RepoConfig::parse(text.as_bytes()).map(|c: RepoConfig| return c.is_case_insensitive);
 	}
 
 	fn object_format(text: &str) -> Result<ObjectFormat, MissReason> {
@@ -221,7 +221,7 @@ mod tests {
 
 	#[test]
 	fn ref_storage_is_any_mention_in_any_case() {
-		let mentioned = |text: &str| return RepoConfig::parse(text.as_bytes()).map(|c: RepoConfig| return c.ref_storage);
+		let mentioned = |text: &str| return RepoConfig::parse(text.as_bytes()).map(|c: RepoConfig| return c.has_ref_storage);
 		assert_eq!(mentioned("[extensions]\n\trefStorage = files\n"), Ok(true));
 		assert_eq!(mentioned("# REFSTORAGE in a comment\n"), Ok(true));
 		assert_eq!(mentioned("[core]\nbare = false\n"), Ok(false));

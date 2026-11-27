@@ -5,7 +5,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{Error as IoError, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 
-use gitblitz::GitEnv;
+/// Finds the git dir of `dir`'s worktree, or `None` outside a git repo. Each action calls it only when it needs the marker.
+pub type GitDirOf = fn(&Path) -> Option<PathBuf>;
 
 /// A marker file name: one plain path component, so the marker always lands inside the git dir.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,8 +32,8 @@ pub enum Verdict {
 
 /// The marker path for `dir`'s worktree, or `None` outside a git repo.
 #[must_use]
-pub fn marker(dir: &Path, flag: Flag<'_>) -> Option<PathBuf> {
-	return gitblitz::git_dir(dir, GitEnv::NONE).ok().map(|git_dir: PathBuf| return git_dir.join(flag.0));
+pub fn marker(dir: &Path, flag: Flag<'_>, git_dir_of: GitDirOf) -> Option<PathBuf> {
+	return git_dir_of(dir).map(|git_dir: PathBuf| return git_dir.join(flag.0));
 }
 
 /// Touches the marker when `edited` ends in one of `suffixes` (any call, if none); returns the marker touched.
@@ -41,13 +42,14 @@ pub fn mark(
 	edited: Option<&OsStr>,
 	flag: Flag<'_>,
 	suffixes: impl IntoIterator<Item = impl AsRef<OsStr>>,
+	git_dir_of: GitDirOf,
 ) -> Result<Option<PathBuf>, IoError> {
 	let mut suffixes = suffixes.into_iter().peekable();
 	let is_marked: bool = suffixes.peek().is_none()
 		|| edited.is_some_and(|path: &OsStr| {
 			return suffixes.any(|suffix| return path.as_encoded_bytes().ends_with(suffix.as_ref().as_encoded_bytes()));
 		});
-	let Some(path) = is_marked.then(|| return marker(dir, flag)).flatten() else {
+	let Some(path) = is_marked.then(|| return marker(dir, flag, git_dir_of)).flatten() else {
 		return Ok(None);
 	};
 	OpenOptions::new().create(true).append(true).open(&path)?;
@@ -55,8 +57,8 @@ pub fn mark(
 }
 
 /// Removes the marker; returns whether one was there.
-pub fn clear(dir: &Path, flag: Flag<'_>) -> Result<bool, IoError> {
-	let Some(path) = marker(dir, flag) else {
+pub fn clear(dir: &Path, flag: Flag<'_>, git_dir_of: GitDirOf) -> Result<bool, IoError> {
+	let Some(path) = marker(dir, flag, git_dir_of) else {
 		return Ok(false);
 	};
 	return match fs::remove_file(&path) {
@@ -68,11 +70,11 @@ pub fn clear(dir: &Path, flag: Flag<'_>) -> Result<bool, IoError> {
 
 /// Whether a gated command should run: `dir` holds every `required` file and its marker is set.
 #[must_use]
-pub fn gate(dir: &Path, flag: Flag<'_>, required: impl IntoIterator<Item = impl AsRef<Path>>) -> Verdict {
+pub fn gate(dir: &Path, flag: Flag<'_>, required: impl IntoIterator<Item = impl AsRef<Path>>, git_dir_of: GitDirOf) -> Verdict {
 	if !required.into_iter().all(|file| return dir.join(file).is_file()) {
 		return Verdict::Skip("a required file is missing from the dir");
 	}
-	return match marker(dir, flag) {
+	return match marker(dir, flag, git_dir_of) {
 		Some(path) if path.is_file() => Verdict::Run,
 		_ => Verdict::Skip("no edit marker"),
 	};
@@ -88,7 +90,7 @@ mod tests {
 	use tempfile::TempDir;
 
 	use super::{clear, gate, mark, Flag, Verdict};
-	use crate::TestResult;
+	use crate::{git_dir_of, TestResult};
 
 	const NAME: &str = "test-edit-flag";
 	const SUFFIXES: [&str; 2] = [".rs", ".toml"];
@@ -137,14 +139,14 @@ mod tests {
 		let (_tmp, wt) = crate_with_worktree()?;
 		let (flag, files) = (flag()?, crate_files());
 		assert!(fs::write(wt.join(".git").join(NAME), "").is_err(), "the old .git/ marker path cannot exist here");
-		assert_eq!(gate(&wt, flag, files), Verdict::Skip("no edit marker"));
-		let got_mark = mark(&wt, edit("src/lib.rs"), flag, SUFFIXES).map_err(|err| format!("mark: {err:?}"))?;
+		assert_eq!(gate(&wt, flag, files, git_dir_of), Verdict::Skip("no edit marker"));
+		let got_mark = mark(&wt, edit("src/lib.rs"), flag, SUFFIXES, git_dir_of).map_err(|err| format!("mark: {err:?}"))?;
 		let touched: PathBuf = got_mark.ok_or("a .rs edit marks")?;
 		assert!(touched.ends_with(Path::new("worktrees").join("wt").join(NAME)), "{}", touched.display());
-		assert_eq!(gate(&wt, flag, files), Verdict::Run);
-		assert!(clear(&wt, flag).map_err(|err| format!("clear: {err:?}"))?);
-		assert_eq!(gate(&wt, flag, files), Verdict::Skip("no edit marker"));
-		assert!(!clear(&wt, flag).map_err(|err| format!("clear: {err:?}"))?);
+		assert_eq!(gate(&wt, flag, files, git_dir_of), Verdict::Run);
+		assert!(clear(&wt, flag, git_dir_of).map_err(|err| format!("clear: {err:?}"))?);
+		assert_eq!(gate(&wt, flag, files, git_dir_of), Verdict::Skip("no edit marker"));
+		assert!(!clear(&wt, flag, git_dir_of).map_err(|err| format!("clear: {err:?}"))?);
 		return Ok(());
 	}
 
@@ -152,19 +154,19 @@ mod tests {
 	fn only_edits_with_a_listed_suffix_mark() -> TestResult {
 		let (_tmp, wt) = crate_with_worktree()?;
 		let (flag, files) = (flag()?, crate_files());
-		let mark_one = |edited: Option<&OsStr>| return mark(&wt, edited, flag, SUFFIXES).map_err(|err| format!("mark: {err:?}"));
+		let mark_one = |edited: Option<&OsStr>| return mark(&wt, edited, flag, SUFFIXES, git_dir_of).map_err(|err| format!("mark: {err:?}"));
 		assert_eq!(mark_one(edit("README.md"))?, None);
 		assert_eq!(mark_one(None)?, None);
-		assert_eq!(gate(&wt, flag, files), Verdict::Skip("no edit marker"));
+		assert_eq!(gate(&wt, flag, files, git_dir_of), Verdict::Skip("no edit marker"));
 		assert!(mark_one(edit("C:/x/Cargo.toml"))?.is_some());
-		assert_eq!(gate(&wt, flag, files), Verdict::Run);
+		assert_eq!(gate(&wt, flag, files, git_dir_of), Verdict::Run);
 		return Ok(());
 	}
 
 	#[test]
 	fn no_suffixes_means_every_call_marks() -> TestResult {
 		let (_tmp, wt) = crate_with_worktree()?;
-		let got: Option<PathBuf> = mark(&wt, None, flag()?, NONE).map_err(|err| format!("mark: {err:?}"))?;
+		let got: Option<PathBuf> = mark(&wt, None, flag()?, NONE, git_dir_of).map_err(|err| format!("mark: {err:?}"))?;
 		assert!(got.is_some_and(|path: PathBuf| return path.is_file()));
 		return Ok(());
 	}
@@ -175,12 +177,12 @@ mod tests {
 		let (_tmp, wt) = crate_with_worktree()?;
 		let other: Flag<'_> = Flag::new(OsStr::new("other-flag")).ok_or("other-flag is valid")?;
 		let (flag, files) = (flag()?, crate_files());
-		let touched: Option<PathBuf> = mark(&wt, edit("a.rs"), flag, SUFFIXES).map_err(|err| format!("mark: {err:?}"))?;
+		let touched: Option<PathBuf> = mark(&wt, edit("a.rs"), flag, SUFFIXES, git_dir_of).map_err(|err| format!("mark: {err:?}"))?;
 		assert!(touched.is_some_and(|path: PathBuf| return path.file_name() == Some(OsStr::new(NAME))));
-		assert_eq!(gate(&wt, flag, files), Verdict::Run);
-		assert_eq!(gate(&wt, other, files), Verdict::Skip("no edit marker"));
-		assert!(!clear(&wt, other).map_err(|err| format!("clear: {err:?}"))?);
-		assert_eq!(gate(&wt, flag, files), Verdict::Run, "clearing another flag leaves this one");
+		assert_eq!(gate(&wt, flag, files, git_dir_of), Verdict::Run);
+		assert_eq!(gate(&wt, other, files, git_dir_of), Verdict::Skip("no edit marker"));
+		assert!(!clear(&wt, other, git_dir_of).map_err(|err| format!("clear: {err:?}"))?);
+		assert_eq!(gate(&wt, flag, files, git_dir_of), Verdict::Run, "clearing another flag leaves this one");
 		return Ok(());
 	}
 
@@ -188,13 +190,13 @@ mod tests {
 	fn gate_skips_dirs_missing_a_required_file() -> TestResult {
 		let (_tmp, wt) = crate_with_worktree()?;
 		let (flag, files) = (flag()?, crate_files());
-		mark(&wt, edit("a.rs"), flag, SUFFIXES).map_err(|err| format!("mark: {err:?}"))?;
+		mark(&wt, edit("a.rs"), flag, SUFFIXES, git_dir_of).map_err(|err| format!("mark: {err:?}"))?;
 		let sub: PathBuf = wt.join("docs");
 		fs::create_dir(&sub).map_err(|err| format!("fs::create_dir(&sub): {err:?}"))?;
-		assert_eq!(gate(&sub, flag, files), Verdict::Skip("a required file is missing from the dir"));
-		assert_eq!(gate(&sub, flag, NONE), Verdict::Run, "nothing required: the marker alone decides");
+		assert_eq!(gate(&sub, flag, files, git_dir_of), Verdict::Skip("a required file is missing from the dir"));
+		assert_eq!(gate(&sub, flag, NONE, git_dir_of), Verdict::Run, "nothing required: the marker alone decides");
 		let both: [&Path; 2] = [Path::new("Cargo.toml"), Path::new("absent.lock")];
-		assert_eq!(gate(&wt, flag, both), Verdict::Skip("a required file is missing from the dir"));
+		assert_eq!(gate(&wt, flag, both, git_dir_of), Verdict::Skip("a required file is missing from the dir"));
 		return Ok(());
 	}
 
@@ -212,8 +214,8 @@ mod tests {
 	fn outside_a_repo_nothing_is_marked_or_cleared() -> TestResult {
 		let tmp: TempDir = tempfile::tempdir().map_err(|err| format!("tempfile::tempdir(): {err:?}"))?;
 		let flag: Flag<'_> = flag()?;
-		assert_eq!(mark(tmp.path(), edit("a.rs"), flag, SUFFIXES).map_err(|err| format!("mark: {err:?}"))?, None);
-		assert!(!clear(tmp.path(), flag).map_err(|err| format!("clear: {err:?}"))?);
+		assert_eq!(mark(tmp.path(), edit("a.rs"), flag, SUFFIXES, git_dir_of).map_err(|err| format!("mark: {err:?}"))?, None);
+		assert!(!clear(tmp.path(), flag, git_dir_of).map_err(|err| format!("clear: {err:?}"))?);
 		return Ok(());
 	}
 }

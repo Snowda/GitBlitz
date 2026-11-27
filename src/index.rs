@@ -212,135 +212,157 @@ mod tests {
 		return out;
 	}
 
-	// v2/v3: the fixed part, two extended-flag bytes when `flags` asks, then `name` NUL-padded to 8 bytes.
-	fn entry(mode: u32, flags: u16, name: &[u8]) -> Vec<u8> {
-		let mut out: Vec<u8> = fixed(mode, flags).to_vec();
-		if flags & 0x4000 != 0 {
-			out.extend_from_slice(&[0, 0]);
+	/// An index built in one buffer: the header, each entry, any extensions, then 20 zero bytes as the checksum.
+	struct Index {
+		out: Vec<u8>,
+		count: u32,
+	}
+
+	impl Index {
+		fn new(version: u32) -> Self {
+			let mut out: Vec<u8> = b"DIRC".to_vec();
+			out.extend_from_slice(&version.to_be_bytes());
+			out.extend_from_slice(&[0; 4]);
+			return Self { out, count: 0 };
 		}
-		out.extend_from_slice(name);
-		out.resize((out.len() + 8) / 8 * 8, 0);
-		return out;
-	}
 
-	fn named(name: &str) -> Vec<u8> {
-		return entry(REGULAR, u16::try_from(name.len()).unwrap_or(0x0FFF).min(0x0FFF), name.as_bytes());
-	}
+		// v2/v3: the fixed part, two extended-flag bytes when `flags` asks, then `name` NUL-padded to 8 bytes.
+		fn entry(mut self, mode: u32, flags: u16, name: &[u8]) -> Self {
+			let start: usize = self.out.len();
+			self.out.extend_from_slice(&fixed(mode, flags));
+			if flags & 0x4000 != 0 {
+				self.out.extend_from_slice(&[0, 0]);
+			}
+			self.out.extend_from_slice(name);
+			let len: usize = self.out.len() - start;
+			self.out.resize(start + (len + 8) / 8 * 8, 0);
+			self.count += 1;
+			return self;
+		}
 
-	// v4: the fixed part, the bytes to strip from the previous name (a one-byte varint), the suffix and a NUL.
-	fn compressed(strip: u8, suffix: &[u8]) -> Vec<u8> {
-		let mut out: Vec<u8> = fixed(REGULAR, 0).to_vec();
-		out.push(strip);
-		out.extend_from_slice(suffix);
-		out.push(0);
-		return out;
-	}
+		fn named(self, name: &str) -> Self {
+			return self.entry(REGULAR, u16::try_from(name.len()).unwrap_or(0x0FFF).min(0x0FFF), name.as_bytes());
+		}
 
-	fn extension(signature: &[u8; 4], data: &[u8]) -> Vec<u8> {
-		let mut out: Vec<u8> = signature.to_vec();
-		out.extend_from_slice(&u32::try_from(data.len()).unwrap_or_default().to_be_bytes());
-		out.extend_from_slice(data);
-		return out;
-	}
+		// v4: the fixed part, the bytes to strip from the previous name (a one-byte varint), the suffix and a NUL.
+		fn compressed(mut self, strip: u8, suffix: &[u8]) -> Self {
+			self.out.extend_from_slice(&fixed(REGULAR, 0));
+			self.out.push(strip);
+			self.out.extend_from_slice(suffix);
+			self.out.push(0);
+			self.count += 1;
+			return self;
+		}
 
-	// Header, `entries`, `extensions`, then 20 zero bytes as the checksum.
-	fn index(version: u32, entries: &[Vec<u8>], extensions: &[u8]) -> Vec<u8> {
-		let mut out: Vec<u8> = b"DIRC".to_vec();
-		out.extend_from_slice(&version.to_be_bytes());
-		out.extend_from_slice(&u32::try_from(entries.len()).unwrap_or_default().to_be_bytes());
-		entries.iter().for_each(|e| out.extend_from_slice(e));
-		out.extend_from_slice(extensions);
-		out.extend_from_slice(&[0; 20]);
-		return out;
+		fn extension(self, signature: &[u8; 4], data: &[u8]) -> Self {
+			return self.raw(signature).raw(&u32::try_from(data.len()).unwrap_or_default().to_be_bytes()).raw(data);
+		}
+
+		fn raw(mut self, bytes: &[u8]) -> Self {
+			self.out.extend_from_slice(bytes);
+			return self;
+		}
+
+		fn finish(mut self) -> Vec<u8> {
+			self.out[8..12].copy_from_slice(&self.count.to_be_bytes());
+			self.out.extend_from_slice(&[0; 20]);
+			return self.out;
+		}
 	}
 
 	// The reader keeps index order. `read_files` sorts.
-	fn paths(bytes: &[u8]) -> Result<Vec<String>, MissReason> {
-		let files: FileList = tracked_paths(bytes.to_vec(), Path::new("index")).map_err(|m| m.reason)?;
-		return Ok(files.texts().map(String::from).collect());
+	fn paths(bytes: Vec<u8>) -> Result<FileList, MissReason> {
+		return tracked_paths(bytes, Path::new("index")).map_err(|m| m.reason);
 	}
 
-	fn owned(names: &[&str]) -> Result<Vec<String>, MissReason> {
-		return Ok(names.iter().map(|n| String::from(*n)).collect());
+	fn assert_lists(index: Index, want: &[&str]) {
+		let got: Result<FileList, MissReason> = paths(index.finish());
+		assert!(got.as_ref().is_ok_and(|files: &FileList| return *files == *want), "{got:?} != {want:?}");
+	}
+
+	// `unit` repeated, less its last byte: `d/d/…/d`.
+	fn repeated(units: &[[u8; 2]]) -> &str {
+		let flat: &[u8] = units.as_flattened();
+		return str::from_utf8(flat.get(..flat.len().saturating_sub(1)).unwrap_or_default()).unwrap_or_default();
 	}
 
 	#[test]
 	fn a_v2_index_lists_its_paths_in_order_past_a_known_extension() {
-		let entries: [Vec<u8>; 2] = [named("a.rs"), named("dir/b.rs")];
-		assert_eq!(paths(&index(2, &entries, &[])), owned(&["a.rs", "dir/b.rs"]));
-		assert_eq!(paths(&index(2, &entries, &extension(b"TREE", b"\0\0"))), owned(&["a.rs", "dir/b.rs"]));
+		let two = || -> Index { return Index::new(2).named("a.rs").named("dir/b.rs") };
+		assert_lists(two(), &["a.rs", "dir/b.rs"]);
+		assert_lists(two().extension(b"TREE", b"\0\0"), &["a.rs", "dir/b.rs"]);
 	}
 
 	// A conflicted (stage > 0) entry or a sparse-directory entry is git's to list.
 	#[test]
 	fn an_unmerged_or_sparse_directory_entry_is_unsupported() {
-		assert_eq!(paths(&index(2, &[entry(REGULAR, 0x1000 | 4, b"a.rs")], &[])), Err(MissReason::UnsupportedIndex));
-		assert_eq!(paths(&index(2, &[entry(SPARSE_DIR, 4, b"dir/")], &[])), Err(MissReason::UnsupportedIndex));
+		assert_eq!(paths(Index::new(2).entry(REGULAR, 0x1000 | 4, b"a.rs").finish()), Err(MissReason::UnsupportedIndex));
+		assert_eq!(paths(Index::new(2).entry(SPARSE_DIR, 4, b"dir/").finish()), Err(MissReason::UnsupportedIndex));
 	}
 
 	#[test]
 	fn a_split_or_sparse_index_extension_is_unsupported() {
 		for signature in [b"link", b"sdir"] {
-			let bytes: Vec<u8> = index(2, &[named("a.rs")], &extension(signature, &[0; 4]));
-			assert_eq!(paths(&bytes), Err(MissReason::UnsupportedIndex), "{signature:?}");
+			let bytes: Vec<u8> = Index::new(2).named("a.rs").extension(signature, &[0; 4]).finish();
+			assert_eq!(paths(bytes), Err(MissReason::UnsupportedIndex), "{signature:?}");
 		}
 	}
 
 	#[test]
 	fn a_block_past_the_checksum_or_a_missing_checksum_is_malformed() {
-		let overlong: Vec<u8> = [b"TREE".as_slice(), &100_u32.to_be_bytes()].concat();
-		assert_eq!(paths(&index(2, &[named("a.rs")], &overlong)), Err(MissReason::Malformed));
-		let mut cut: Vec<u8> = index(2, &[named("a.rs")], &[]);
+		let overlong: Index = Index::new(2).named("a.rs").raw(b"TREE").raw(&100_u32.to_be_bytes());
+		assert_eq!(paths(overlong.finish()), Err(MissReason::Malformed));
+		let mut cut: Vec<u8> = Index::new(2).named("a.rs").finish();
 		cut.truncate(cut.len().saturating_sub(20));
-		assert_eq!(paths(&cut), Err(MissReason::Malformed));
-		assert_eq!(paths(b"DIRC\0\0\0\x02\0\0\0\0"), Err(MissReason::Malformed), "shorter than a checksum");
+		assert_eq!(paths(cut), Err(MissReason::Malformed));
+		assert_eq!(paths(b"DIRC\0\0\0\x02\0\0\0\0".to_vec()), Err(MissReason::Malformed), "shorter than a checksum");
 	}
 
 	// A flags length of 0xFFF means "this long or longer": the name runs to its NUL, and the next entry follows.
 	#[test]
 	fn a_name_of_0xfff_bytes_or_more_is_read_to_its_nul() {
-		let long: String = format!("{}f.rs", "d/".repeat(2500));
-		assert_eq!(paths(&index(2, &[named(&long), named("z.rs")], &[])), owned(&[&long, "z.rs"]));
+		let dirs: [[u8; 2]; 2500] = [*b"d/"; 2500];
+		let long: &str = repeated(&dirs);
+		assert!(long.len() > 0xFFF, "{}", long.len());
+		assert_lists(Index::new(2).named(long).named("z.rs"), &[long, "z.rs"]);
 	}
 
 	// Names longer than the fixed part overlap their own move to the front, and a later name moves over an earlier entry.
 	#[test]
 	fn names_that_overlap_their_move_to_the_front_read_intact() {
-		let long: String = format!("{}a.rs", "x/".repeat(200));
-		let longer: String = format!("{}b.rs", "y/".repeat(5000));
-		let entries: [Vec<u8>; 4] = [named("a"), named(&long), entry(REGULAR, 0x4000 | 4, b"c.rs"), named(&longer)];
-		assert_eq!(paths(&index(3, &entries, &extension(b"TREE", b"\0\0"))), owned(&["a", &long, "c.rs", &longer]));
+		let (xs, ys): ([[u8; 2]; 200], [[u8; 2]; 5000]) = ([*b"x/"; 200], [*b"y/"; 5000]);
+		let (long, longer): (&str, &str) = (repeated(&xs), repeated(&ys));
+		let index: Index = Index::new(3).named("a").named(long).entry(REGULAR, 0x4000 | 4, b"c.rs").named(longer);
+		assert_lists(index.extension(b"TREE", b"\0\0"), &["a", long, "c.rs", longer]);
 	}
 
 	// v3's extended flag puts two bytes before the name. The reader skips them and keeps the name and the next entry intact.
 	#[test]
 	fn a_v3_extended_entry_skips_its_extra_flag_bytes() {
-		let entries: [Vec<u8>; 2] = [entry(REGULAR, 0x4000 | 4, b"x.rs"), named("y.rs")];
-		assert_eq!(paths(&index(3, &entries, &[])), owned(&["x.rs", "y.rs"]));
+		assert_lists(Index::new(3).entry(REGULAR, 0x4000 | 4, b"x.rs").named("y.rs"), &["x.rs", "y.rs"]);
 	}
 
 	// Each name must be UTF-8 on its own: the reader refuses two halves of `é`, which together are UTF-8.
 	#[test]
 	fn a_non_utf8_name_is_malformed() {
-		assert_eq!(paths(&index(2, &[entry(REGULAR, 4, b"caf\xe9")], &[])), Err(MissReason::Malformed));
-		let halves: [Vec<u8>; 2] = [entry(REGULAR, 1, b"\xc3"), entry(REGULAR, 1, b"\xa9")];
-		assert_eq!(paths(&index(2, &halves, &[])), Err(MissReason::Malformed));
+		assert_eq!(paths(Index::new(2).entry(REGULAR, 4, b"caf\xe9").finish()), Err(MissReason::Malformed));
+		let halves: Index = Index::new(2).entry(REGULAR, 1, b"\xc3").entry(REGULAR, 1, b"\xa9");
+		assert_eq!(paths(halves.finish()), Err(MissReason::Malformed));
 	}
 
 	#[test]
 	fn a_v4_entry_reuses_the_previous_name_and_refuses_an_overlong_strip() {
-		let shared: [Vec<u8>; 3] = [compressed(0, b"dir/a.rs"), compressed(4, b"b.rs"), compressed(4, b"c/d.rs")];
-		assert_eq!(paths(&index(4, &shared, &[])), owned(&["dir/a.rs", "dir/b.rs", "dir/c/d.rs"]));
-		assert_eq!(paths(&index(4, &[compressed(1, b"a.rs")], &[])), Err(MissReason::Malformed), "nothing to strip");
-		let overlong: [Vec<u8>; 2] = [compressed(0, b"ab"), compressed(3, b"c")];
-		assert_eq!(paths(&index(4, &overlong, &[])), Err(MissReason::Malformed), "more to strip than the previous name");
+		let shared: Index = Index::new(4).compressed(0, b"dir/a.rs").compressed(4, b"b.rs").compressed(4, b"c/d.rs");
+		assert_lists(shared, &["dir/a.rs", "dir/b.rs", "dir/c/d.rs"]);
+		assert_eq!(paths(Index::new(4).compressed(1, b"a.rs").finish()), Err(MissReason::Malformed), "nothing to strip");
+		let overlong: Index = Index::new(4).compressed(0, b"ab").compressed(3, b"c");
+		assert_eq!(paths(overlong.finish()), Err(MissReason::Malformed), "more to strip than the previous name");
 	}
 
 	// git strips bytes, so `é` (C3 A9) then `ê` (C3 AA) keeps one byte of the first and adds the rest.
 	#[test]
 	fn a_v4_strip_may_cut_inside_a_character() {
-		let accents: [Vec<u8>; 2] = [compressed(0, "é".as_bytes()), compressed(1, b"\xaa")];
-		assert_eq!(paths(&index(4, &accents, &[])), owned(&["é", "ê"]));
+		assert_lists(Index::new(4).compressed(0, "é".as_bytes()).compressed(1, b"\xaa"), &["é", "ê"]);
 	}
 
 	#[test]

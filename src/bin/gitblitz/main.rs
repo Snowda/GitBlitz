@@ -145,7 +145,7 @@ enum HookAction<'a> {
 
 impl HookAction<'_> {
 	/// Whether one of this action's own inputs is a payload field.
-	const fn reads_payload(&self) -> bool {
+	const fn needs_payload(&self) -> bool {
 		return match self {
 			Self::Mark { path, .. } => matches!(path, Source::Field(_)),
 			Self::Clear { .. } => false,
@@ -265,7 +265,7 @@ fn run(args: &[OsString], stdin: &mut impl Read, out: &mut impl Write, err: &mut
 
 // Reads stdin only when an input is a payload field, so a caller with plain arguments sends nothing.
 fn hook(dir: Source<'_>, action: HookAction<'_>, cwd: &Path, stdin: &mut impl Read, err: &mut impl Write) -> Exit {
-	let payload: Value = if matches!(dir, Source::Field(_)) || action.reads_payload() {
+	let payload: Value = if matches!(dir, Source::Field(_)) || action.needs_payload() {
 		match payload::read(stdin) {
 			Ok(payload) => payload,
 			Err(e) => return emit(err, format!("gitblitz: reading the hook payload: {e}"), Exit::Failure),
@@ -296,6 +296,11 @@ fn answer(query: Query, dir: &Path, out: &mut impl Write, err: &mut impl Write) 
 	};
 }
 
+// The git dir the edit markers live in, found as `answer` finds it.
+fn git_dir_of(dir: &Path) -> Option<PathBuf> {
+	return gitblitz::git_dir(dir, GitEnv::NONE).ok();
+}
+
 // The answer on `out`, or why it failed on `err`.
 fn reply(answer: Result<impl Display, impl Display>, out: &mut impl Write, err: &mut impl Write) -> Exit {
 	return match answer {
@@ -307,14 +312,14 @@ fn reply(answer: Result<impl Display, impl Display>, out: &mut impl Write, err: 
 fn on_hook(action: HookAction<'_>, dir: &Path, payload: &Value, err: &mut impl Write) -> Exit {
 	let done: Result<(), io::Error> = match action {
 		HookAction::Mark { flag, suffixes, path } => match resolve(path, payload) {
-			Ok(edited) => hook::mark(dir, edited, flag, suffixes.iter()).map(drop),
+			Ok(edited) => hook::mark(dir, edited, flag, suffixes.iter(), git_dir_of).map(drop),
 			Err(e) => return emit(err, format!("gitblitz: {e}"), Exit::Failure),
 		},
-		HookAction::Clear { flag } => hook::clear(dir, flag).map(drop),
+		HookAction::Clear { flag } => hook::clear(dir, flag, git_dir_of).map(drop),
 		HookAction::Gate { flag, required, skip_if, program, args } => {
 			return match skip_if.map_or(Ok(false), |field: &str| return payload::truth(payload, field)) {
 				Ok(true) => Exit::Success,
-				Ok(false) => match hook::gate(dir, flag, required.iter()) {
+				Ok(false) => match hook::gate(dir, flag, required.iter(), git_dir_of) {
 					Verdict::Run => run_gated(program, args, dir, err),
 					Verdict::Skip(_) => Exit::Success,
 				},

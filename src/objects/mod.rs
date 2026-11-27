@@ -24,8 +24,8 @@ use std::path::{Path, PathBuf};
 use foldhash::HashMap;
 
 pub use batch::{ObjectRef, Objects, TreeEntries, TreeEntry};
-pub(crate) use batch::TreeHead;
-pub use kind::ObjectKind;
+pub(crate) use batch::{Slot, TreeHead};
+pub use kind::{Header, Object, ObjectKind};
 pub use oid::{Oid, OidError, OID_HEX_LEN};
 use store::Store;
 
@@ -34,6 +34,7 @@ use crate::discover::read_git_dir;
 use crate::error::{Miss, MissReason};
 use crate::lines::{scan_lines, scan_text_lines};
 use crate::refs::common_dir;
+use crate::span::Span;
 
 const OBJECTS_DIR: &str = "objects";
 const REPLACE_DIR: &str = "refs/replace";
@@ -45,21 +46,6 @@ const SHA1_NAME: &str = "sha1";
 // A tag of a tag of ... ends here. git's own peel has no limit, so a longer chain goes to git.
 const PEEL_MAX: usize = 64;
 const MAGIC_PREFIX: char = ':';
-
-/// An object's type and size, as `git cat-file --batch-check` prints them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Header {
-	pub kind: ObjectKind,
-	pub size: u64,
-}
-
-/// An object as `git cat-file --batch` prints it. `body` is `None` when `size` is over the caller's cap.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Object {
-	pub kind: ObjectKind,
-	pub size: u64,
-	pub body: Option<Vec<u8>>,
-}
 
 /// `oid`'s type and size from its header alone. A [`Miss`] whenever the files cannot answer for sure.
 pub fn read_object_header(dir: &Path, oid: &Oid) -> Result<Header, Miss> {
@@ -98,8 +84,8 @@ pub fn read_object(dir: &Path, oid: &Oid, cap: u64) -> Result<Object, Miss> {
 pub fn read_tree_entries(dir: &Path, treeish: &Oid, paths: &[&str]) -> Result<TreeEntries, Miss> {
 	let store: Store = open(dir)?;
 	check_paths(dir, paths)?;
-	let root: Oid = peel_to_tree(&store, treeish)?;
-	let mut trees: HashMap<Oid, Vec<u8>> = HashMap::default();
+	let mut trees: Trees = Trees::default();
+	let root: Oid = trees.peel(&store, treeish)?;
 	let mut found: TreeEntries = TreeEntries::default();
 	for path in paths {
 		if let Some(head) = walk(&store, &mut trees, root, path)? {
@@ -114,8 +100,9 @@ pub fn read_tree_entries(dir: &Path, treeish: &Oid, paths: &[&str]) -> Result<Tr
 pub fn read_tree_entry<'p>(dir: &Path, treeish: &Oid, path: &'p str) -> Result<Option<TreeEntry<'p>>, Miss> {
 	let store: Store = open(dir)?;
 	check_paths(dir, &[path])?;
-	let root: Oid = peel_to_tree(&store, treeish)?;
-	let head: Option<TreeHead> = walk(&store, &mut HashMap::default(), root, path)?;
+	let mut trees: Trees = Trees::default();
+	let root: Oid = trees.peel(&store, treeish)?;
+	let head: Option<TreeHead> = walk(&store, &mut trees, root, path)?;
 	return Ok(head.map(|head| return head.with_path(path)));
 }
 
@@ -199,28 +186,64 @@ fn check_paths(dir: &Path, paths: &[&str]) -> Result<(), Miss> {
 	return Ok(());
 }
 
-fn peel_to_tree(store: &Store, treeish: &Oid) -> Result<Oid, Miss> {
-	let mut oid: Oid = *treeish;
-	for _ in 0..PEEL_MAX {
-		let object: Object = store.read(&oid)?;
-		let body: &[u8] = object.body.as_deref().unwrap_or_default();
-		let next: Option<Oid> = match object.kind {
-			ObjectKind::Tree => return Ok(oid),
-			ObjectKind::Commit => tree::commit_tree(body),
-			ObjectKind::Tag => tree::tag_target(body),
-			ObjectKind::Blob => return Err(Miss::new(Path::new(oid.hex().as_str()), MissReason::NotATree)),
-		};
-		oid = next.ok_or_else(|| return Miss::new(Path::new(oid.hex().as_str()), MissReason::Malformed))?;
+/// The tree bodies read so far, end to end in one buffer.
+#[derive(Default)]
+struct Trees {
+	buf: Vec<u8>,
+	spans: HashMap<Oid, Span>,
+}
+
+impl Trees {
+	/// `treeish` peeled to its tree, which stays cached. The buffer keeps no commit or tag body.
+	fn peel(&mut self, store: &Store, treeish: &Oid) -> Result<Oid, Miss> {
+		let mut oid: Oid = *treeish;
+		for _ in 0..PEEL_MAX {
+			let start: usize = self.buf.len();
+			let header: Header = store.read_into(&oid, &mut self.buf)?;
+			let body: &[u8] = self.buf.get(start..).unwrap_or_default();
+			let next: Option<Oid> = match header.kind {
+				ObjectKind::Tree => {
+					self.spans.insert(oid, Span::new(start, self.buf.len()));
+					return Ok(oid);
+				}
+				ObjectKind::Commit => tree::commit_tree(body),
+				ObjectKind::Tag => tree::tag_target(body),
+				ObjectKind::Blob => None,
+			};
+			self.buf.truncate(start);
+			if header.kind == ObjectKind::Blob {
+				return Err(Miss::new(Path::new(oid.hex().as_str()), MissReason::NotATree));
+			}
+			oid = next.ok_or_else(|| return Miss::new(Path::new(oid.hex().as_str()), MissReason::Malformed))?;
+		}
+		return Err(Miss::new(Path::new(treeish.hex().as_str()), MissReason::NotATree));
 	}
-	return Err(Miss::new(Path::new(treeish.hex().as_str()), MissReason::NotATree));
+
+	/// The body of tree `oid`, read once and then served from the buffer.
+	fn body(&mut self, store: &Store, oid: &Oid) -> Result<&[u8], Miss> {
+		let span: Span = match self.spans.get(oid) {
+			Some(&span) => span,
+			None => {
+				let start: usize = self.buf.len();
+				if store.read_into(oid, &mut self.buf)?.kind != ObjectKind::Tree {
+					self.buf.truncate(start);
+					return Err(Miss::new(Path::new(oid.hex().as_str()), MissReason::Malformed));
+				}
+				let span: Span = Span::new(start, self.buf.len());
+				self.spans.insert(*oid, span);
+				span
+			}
+		};
+		return Ok(span.bytes(&self.buf));
+	}
 }
 
 // One path from the root tree. A component that is absent, or a file or submodule mid-path, is no entry.
-fn walk(store: &Store, trees: &mut HashMap<Oid, Vec<u8>>, root: Oid, path: &str) -> Result<Option<TreeHead>, Miss> {
+fn walk(store: &Store, trees: &mut Trees, root: Oid, path: &str) -> Result<Option<TreeHead>, Miss> {
 	let mut tree_oid: Oid = root;
 	let mut parts = path.split('/').peekable();
 	while let Some(part) = parts.next() {
-		let body: &[u8] = tree_body(store, trees, &tree_oid)?;
+		let body: &[u8] = trees.body(store, &tree_oid)?;
 		let bad = || -> Miss { return Miss::new(Path::new(tree_oid.hex().as_str()), MissReason::Malformed) };
 		let Some(raw) = tree::find(body, part.as_bytes()).map_err(|_| return bad())? else {
 			return Ok(None);
@@ -236,17 +259,6 @@ fn walk(store: &Store, trees: &mut HashMap<Oid, Vec<u8>>, root: Oid, path: &str)
 		tree_oid = raw.oid;
 	}
 	return Ok(None);
-}
-
-fn tree_body<'t>(store: &Store, trees: &'t mut HashMap<Oid, Vec<u8>>, oid: &Oid) -> Result<&'t [u8], Miss> {
-	if !trees.contains_key(oid) {
-		let object: Object = store.read(oid)?;
-		if object.kind != ObjectKind::Tree {
-			return Err(Miss::new(Path::new(oid.hex().as_str()), MissReason::Malformed));
-		}
-		trees.insert(*oid, object.body.unwrap_or_default());
-	}
-	return trees.get(oid).map(Vec::as_slice).ok_or_else(|| return Miss::new(Path::new(oid.hex().as_str()), MissReason::Malformed));
 }
 
 #[cfg(test)]
@@ -285,7 +297,7 @@ mod tests {
 		}
 		// git sorts the tree `src` as `src/`, after the file `src.rs`.
 		let pair: TreeEntries = assert_tree_matches(dir, &head, &["src", "src.rs"])?;
-		assert_eq!(pair.iter().map(|e| e.path).collect::<Vec<&str>>(), ["src.rs", "src"]);
+		assert!(pair.iter().map(|e| return e.path).eq(["src.rs", "src"]), "{pair:?}");
 		return Ok(());
 	}
 
@@ -370,7 +382,7 @@ mod tests {
 	fn a_repeated_path_lists_once() -> TestResult {
 		let (repo, head) = every_mode_repo()?;
 		let listed: TreeEntries = assert_tree_matches(repo.path(), &head, &["README.md", "src", "README.md"])?;
-		assert_eq!(listed.iter().map(|e| e.path).collect::<Vec<&str>>(), ["README.md", "src"]);
+		assert!(listed.iter().map(|e| return e.path).eq(["README.md", "src"]), "{listed:?}");
 		return Ok(());
 	}
 

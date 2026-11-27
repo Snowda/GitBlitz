@@ -4,12 +4,11 @@ use std::io::{self, Read};
 use std::path::Path;
 
 use arrayvec::ArrayString;
-use foldhash::HashMap;
 
 use crate::env::GitEnv;
 use crate::error::{Error, Miss, MissReason, Unparsed};
 use crate::fallback::{self, Failed};
-use crate::objects::{read_objects, read_tree_entries, Header, ObjectKind, Objects, Oid, TreeEntries, TreeHead, OID_HEX_LEN};
+use crate::objects::{read_objects, read_tree_entries, Header, ObjectKind, Objects, Oid, Slot, TreeEntries, TreeHead, OID_HEX_LEN};
 use crate::span::Span;
 
 const BATCH_CHECK_ARGS: &[&str] = &["cat-file", "--batch-check"];
@@ -36,32 +35,21 @@ pub fn objects(dir: &Path, env: GitEnv<'_>, oids: &[Oid], cap: u64) -> Result<Ob
 }
 
 // `git cat-file --batch-check` for every id, then `--batch` for those found within `cap`.
+// git answers `--batch` in the order asked, so each body goes straight to its slot.
 fn objects_by_git(dir: &Path, env: GitEnv<'_>, oids: &[Oid], cap: u64) -> Result<Objects, Failed> {
 	let checked: Vec<u8> = fallback::run_objects(dir, BATCH_CHECK_ARGS, [], OidLines::new(oids.iter()), env)?;
-	let headers: Vec<Option<Header>> = parse_batch_check(&checked, oids).map_err(|text| return Failed::unparsed(BATCH_CHECK_ARGS, text))?;
-	let mut wanted =
-		oids.iter().zip(&headers).filter(|(_, h)| return h.is_some_and(|h| return h.size <= cap)).map(|(oid, _)| return oid).peekable();
+	let mut slots: Vec<Slot> = parse_batch_check(&checked, oids).map_err(|text| return Failed::unparsed(BATCH_CHECK_ARGS, text))?;
+	let mut wanted = oids.iter().zip(&slots).filter(|(_, slot)| return is_wanted(slot, cap)).map(|(oid, _)| return oid).peekable();
 	let mut batch: Vec<u8> = Vec::new();
-	let mut bodies: HashMap<Oid, (Header, Span)> = HashMap::default();
 	if wanted.peek().is_some() {
 		batch = fallback::run_objects(dir, BATCH_ARGS, [], OidLines::new(wanted), env)?;
-		bodies = parse_batch(&batch).map_err(|text| return Failed::unparsed(BATCH_ARGS, text))?;
+		parse_batch(&batch, oids, &mut slots, cap).map_err(|text| return Failed::unparsed(BATCH_ARGS, text))?;
 	}
-	let slots: Vec<Option<(Header, Option<Span>)>> = oids
-		.iter()
-		.zip(headers)
-		.map(|(oid, header)| {
-			let Some(header) = header else {
-				return Ok(None);
-			};
-			if header.size > cap {
-				return Ok(Some((header, None)));
-			}
-			let &(found, body) = bodies.get(oid).ok_or_else(|| return Failed::unparsed(BATCH_ARGS, Unparsed::Object(*oid, "vanished")))?;
-			return Ok(Some((found, Some(body))));
-		})
-		.collect::<Result<_, Failed>>()?;
 	return Ok(Objects::from_parts(batch, slots));
+}
+
+fn is_wanted(slot: &Slot, cap: u64) -> bool {
+	return slot.is_some_and(|(header, _)| return header.size <= cap);
 }
 
 /// The entries `git ls-tree --full-tree -l <treeish> -- <paths>` run in `dir` with `env` prints.
@@ -125,13 +113,14 @@ impl<'o, I: Iterator<Item = &'o Oid>> Read for OidLines<I> {
 }
 
 // One `<oid> <type> <size>` line per asked id, in order, or `<oid>` then [`MISSING`] for an absent one.
-fn parse_batch_check(out: &[u8], oids: &[Oid]) -> Result<Vec<Option<Header>>, Unparsed> {
+// Each found slot has no body yet.
+fn parse_batch_check(out: &[u8], oids: &[Oid]) -> Result<Vec<Slot>, Unparsed> {
 	let text: &str = str::from_utf8(out).map_err(|_| return Unparsed::NotUtf8("batch-check output"))?;
 	let count: usize = text.lines().count();
 	if count != oids.len() {
 		return Err(Unparsed::Count { lines: count, ids: oids.len() });
 	}
-	return text.lines().map(|line| return parse_batch_header(line).map(|(_, header)| return header)).collect();
+	return text.lines().map(|line| return parse_batch_header(line).map(|(_, header)| return header.map(|h| return (h, None)))).collect();
 }
 
 fn parse_batch_header(line: &str) -> Result<(Oid, Option<Header>), Unparsed> {
@@ -148,27 +137,49 @@ fn parse_batch_header(line: &str) -> Result<(Oid, Option<Header>), Unparsed> {
 	return Ok((oid, Some(Header { kind, size })));
 }
 
-// `<oid> <type> <size>\n<body>\n` per object found, each body a span of `out`. An absent object's line carries no body.
-fn parse_batch(out: &[u8]) -> Result<HashMap<Oid, (Header, Span)>, Unparsed> {
-	let mut found: HashMap<Oid, (Header, Span)> = HashMap::default();
+// `<oid> <type> <size>\n<body>\n` per wanted slot of `oids`, in order: each body goes to its slot as a span of `out`.
+fn parse_batch(out: &[u8], oids: &[Oid], slots: &mut [Slot], cap: u64) -> Result<(), Unparsed> {
 	let mut at: usize = 0;
-	while let Some(rest) = out.get(at..).filter(|rest| return !rest.is_empty()) {
-		let newline: usize = rest.iter().position(|&b| return b == b'\n').ok_or(Unparsed::Truncated)?;
-		let line: &str = str::from_utf8(rest.get(..newline).unwrap_or_default()).map_err(|_| return Unparsed::NotUtf8("batch header"))?;
-		at += newline + 1;
-		let (oid, header) = parse_batch_header(line)?;
-		let Some(header) = header else {
-			continue;
-		};
-		let len: usize = usize::try_from(header.size).map_err(|_| return Unparsed::Object(oid, "too large"))?;
-		let end: usize = at.checked_add(len).filter(|&end| return end <= out.len()).ok_or(Unparsed::Object(oid, "body cut short"))?;
-		if out.get(end) != Some(&b'\n') {
-			return Err(Unparsed::Object(oid, "body not followed by a newline"));
+	oids.iter().zip(slots.iter_mut()).filter(|(_, slot)| return is_wanted(slot, cap)).try_for_each(|(&oid, slot)| -> Result<(), Unparsed> {
+		if at == out.len() {
+			return Err(Unparsed::Object(oid, "vanished"));
 		}
-		found.insert(oid, (header, Span::new(at, end)));
-		at = end + 1;
+		let record: Record = batch_record(out, at)?;
+		if record.oid != oid {
+			return Err(Unparsed::Object(oid, "answered out of order"));
+		}
+		*slot = Some(record.found.map(|(header, body)| return (header, Some(body))).ok_or(Unparsed::Object(oid, "vanished"))?);
+		at = record.next;
+		return Ok(());
+	})?;
+	if at == out.len() {
+		return Ok(());
 	}
-	return Ok(found);
+	return Err(Unparsed::Object(batch_record(out, at)?.oid, "not asked for"));
+}
+
+/// One `--batch` record: its id, its header and body span (`None` when git reports it absent), and where the next one starts.
+struct Record {
+	oid: Oid,
+	found: Option<(Header, Span)>,
+	next: usize,
+}
+
+fn batch_record(out: &[u8], at: usize) -> Result<Record, Unparsed> {
+	let rest: &[u8] = out.get(at..).unwrap_or_default();
+	let newline: usize = rest.iter().position(|&b| return b == b'\n').ok_or(Unparsed::Truncated)?;
+	let line: &str = str::from_utf8(rest.get(..newline).unwrap_or_default()).map_err(|_| return Unparsed::NotUtf8("batch header"))?;
+	let start: usize = at + newline + 1;
+	let (oid, header) = parse_batch_header(line)?;
+	let Some(header) = header else {
+		return Ok(Record { oid, found: None, next: start });
+	};
+	let len: usize = usize::try_from(header.size).map_err(|_| return Unparsed::Object(oid, "too large"))?;
+	let end: usize = start.checked_add(len).filter(|&end| return end <= out.len()).ok_or(Unparsed::Object(oid, "body cut short"))?;
+	if out.get(end) != Some(&b'\n') {
+		return Err(Unparsed::Object(oid, "body not followed by a newline"));
+	}
+	return Ok(Record { oid, found: Some((header, Span::new(start, end))), next: end + 1 });
 }
 
 // `<mode> <type> <oid> <size>\t<path>\0` per entry, each path a span of `out`.
@@ -210,6 +221,7 @@ mod tests {
 	use std::io::Read;
 	use std::path::{Path, PathBuf};
 
+	use arrayvec::{ArrayString, ArrayVec};
 	use tempfile::TempDir;
 
 	use super::{objects, parse_batch, parse_batch_check, parse_ls_tree, tree_entries, OidLines, BATCH_CHECK_ARGS, LS_TREE_ARGS};
@@ -218,23 +230,28 @@ mod tests {
 	use crate::objects::test_support::{
 		batch_text, commit_all, every_mode_repo, git_ls_tree, history_repo, ls_tree_text, oid, oid_lines, put, GITLINK_TARGET, NO_CAP,
 	};
-	use crate::objects::{read_object, read_objects, read_tree_entries, Header, Object, ObjectKind, ObjectRef, Objects, Oid, TreeEntries, TreeEntry};
+	use crate::objects::{read_object, read_objects, read_tree_entries, Header, Object, ObjectKind, ObjectRef, Objects, Oid, Slot, TreeEntries, TreeEntry};
 	use crate::refs::OidHex;
-	use crate::testrepo::{expect_err, git, git_bytes, new_repo, rev, Lossy, TestResult};
+	use crate::testrepo::{expect_err, git, git_bytes, new_repo, rev, stack_fmt, Lossy, TestResult, STACK_TEXT_MAX};
 
 	const A: &str = "0123456789abcdef0123456789abcdef01234567";
 	const B: &str = "89abcdef0123456789abcdef0123456789abcdef";
 
+	// A blob header of `size` bytes.
+	const fn blob(size: u64) -> Header {
+		return Header { kind: ObjectKind::Blob, size };
+	}
+
 	#[test]
 	fn batch_check_lines_map_to_headers_and_missing() -> TestResult {
 		let oids: [Oid; 2] = [oid(A)?, oid(B)?];
-		let out: String = format!("{A} blob 12\n{B} missing\n");
-		let headers: Vec<Option<Header>> = parse_batch_check(out.as_bytes(), &oids).map_err(|e| e.to_string())?;
-		assert_eq!(headers, vec![Some(Header { kind: ObjectKind::Blob, size: 12 }), None]);
-		let one_line: String = format!("{A} blob 12\n");
+		let out: ArrayString<STACK_TEXT_MAX> = stack_fmt(format_args!("{A} blob 12\n{B} missing\n"))?;
+		let slots: Vec<Slot> = parse_batch_check(out.as_bytes(), &oids).map_err(|e| e.to_string())?;
+		assert_eq!(slots, [Some((Header { kind: ObjectKind::Blob, size: 12 }, None)), None]);
+		let one_line: ArrayString<STACK_TEXT_MAX> = stack_fmt(format_args!("{A} blob 12\n"))?;
 		assert_eq!(parse_batch_check(one_line.as_bytes(), &oids), Err(Unparsed::Count { lines: 1, ids: 2 }));
-		let bad_line: String = format!("{A} blob x");
-		let bad_size: String = format!("{bad_line}\n{B} missing\n");
+		let bad_line: ArrayString<STACK_TEXT_MAX> = stack_fmt(format_args!("{A} blob x"))?;
+		let bad_size: ArrayString<STACK_TEXT_MAX> = stack_fmt(format_args!("{bad_line}\n{B} missing\n"))?;
 		assert_eq!(parse_batch_check(bad_size.as_bytes(), &oids), Err(Unparsed::line(&bad_line)));
 		return Ok(());
 	}
@@ -247,15 +264,15 @@ mod tests {
 		[1_usize, 7, 40, 41, 42, 4096].iter().try_for_each(|&size: &usize| -> TestResult {
 			let mut lines = OidLines::new(oids.iter());
 			let mut buf: [u8; 4096] = [0; 4096];
-			let mut got: Vec<u8> = Vec::new();
+			let mut got: ArrayVec<u8, 256> = ArrayVec::new();
 			loop {
 				let read: usize = lines.read(buf.get_mut(..size).unwrap_or_default()).map_err(|e| e.to_string())?;
 				if read == 0 {
 					break;
 				}
-				got.extend_from_slice(buf.get(..read).unwrap_or_default());
+				got.try_extend_from_slice(buf.get(..read).unwrap_or_default()).map_err(|e| e.to_string())?;
 			}
-			assert_eq!(got, want, "reads of {size}");
+			assert_eq!(got.as_slice(), want.as_slice(), "reads of {size}");
 			return Ok(());
 		})?;
 		assert_eq!(OidLines::new([].iter()).read(&mut [0; 8]).map_err(|e| e.to_string())?, 0, "no ids, no bytes");
@@ -265,27 +282,41 @@ mod tests {
 	#[test]
 	fn unparsed_prints_the_messages_git_errors_carried_before() -> TestResult {
 		let a: Oid = oid(A)?;
-		let cases: [(Unparsed, String); 9] = [
-			(Unparsed::NotUtf8("batch header"), "non-UTF-8 batch header".to_owned()),
-			(Unparsed::Count { lines: 1, ids: 2 }, "1 lines for 2 ids".to_owned()),
-			(Unparsed::line("x \"y\""), "batch line \"x \\\"y\\\"\"".to_owned()),
-			(Unparsed::Truncated, "truncated batch header".to_owned()),
-			(Unparsed::Object(a, "too large"), format!("{A} too large")),
-			(Unparsed::Object(a, "body cut short"), format!("{A} body cut short")),
-			(Unparsed::Object(a, "vanished"), format!("{A} vanished")),
-			(Unparsed::record("junk"), "ls-tree record \"junk\"".to_owned()),
-			(Unparsed::NotUtf8("ls-tree record"), "non-UTF-8 ls-tree record".to_owned()),
+		// The id an `Object` message starts with, then the rest.
+		let cases: [(Unparsed, &str, &str); 12] = [
+			(Unparsed::NotUtf8("batch header"), "", "non-UTF-8 batch header"),
+			(Unparsed::Count { lines: 1, ids: 2 }, "", "1 lines for 2 ids"),
+			(Unparsed::line("x \"y\""), "", "batch line \"x \\\"y\\\"\""),
+			(Unparsed::Truncated, "", "truncated batch header"),
+			(Unparsed::Object(a, "too large"), A, " too large"),
+			(Unparsed::Object(a, "body cut short"), A, " body cut short"),
+			(Unparsed::Object(a, "vanished"), A, " vanished"),
+			(Unparsed::Object(a, "answered out of order"), A, " answered out of order"),
+			(Unparsed::Object(a, "not asked for"), A, " not asked for"),
+			(Unparsed::Object(a, "body not followed by a newline"), A, " body not followed by a newline"),
+			(Unparsed::record("junk"), "", "ls-tree record \"junk\""),
+			(Unparsed::NotUtf8("ls-tree record"), "", "non-UTF-8 ls-tree record"),
 		];
-		cases.iter().for_each(|(unparsed, want)| assert_eq!(&unparsed.to_string(), want, "{unparsed:?}"));
+		cases.iter().try_for_each(|(unparsed, id, rest)| -> TestResult {
+			let printed: ArrayString<STACK_TEXT_MAX> = stack_fmt(format_args!("{unparsed}"))?;
+			assert_eq!(printed.strip_prefix(id), Some(*rest), "{unparsed:?}");
+			return Ok(());
+		})?;
 		return Ok(());
 	}
 
 	// `Unparsed::line` keeps a line that fits whole. A longer one keeps a char-boundary head and ends in `…`.
 	#[test]
 	fn a_long_line_is_cut_to_an_excerpt_on_a_char_boundary() -> TestResult {
-		let fits: String = "x".repeat(EXCERPT_MAX);
-		assert_eq!(Unparsed::line(&fits).to_string(), format!("batch line {fits:?}"));
-		["x".repeat(EXCERPT_MAX + 1), "é".repeat(EXCERPT_MAX), format!("x{}", "é".repeat(EXCERPT_MAX))].iter().try_for_each(|long: &String| -> TestResult {
+		let fill: [u8; EXCERPT_MAX + 1] = [b'x'; EXCERPT_MAX + 1];
+		let fits: &str = str::from_utf8(fill.get(..EXCERPT_MAX).unwrap_or_default()).map_err(|e| e.to_string())?;
+		assert_eq!(Unparsed::line(fits).to_string(), format!("batch line {fits:?}"));
+		let accents: [[u8; 2]; EXCERPT_MAX] = ["é".as_bytes().try_into().map_err(|_| "é is two bytes")?; EXCERPT_MAX];
+		let mut mixed: [u8; 1 + 2 * EXCERPT_MAX] = [b'x'; 1 + 2 * EXCERPT_MAX];
+		mixed.get_mut(1..).unwrap_or_default().copy_from_slice(accents.as_flattened());
+		let longs: [&[u8]; 3] = [&fill, accents.as_flattened(), &mixed];
+		longs.iter().try_for_each(|bytes: &&[u8]| -> TestResult {
+			let long: &str = str::from_utf8(bytes).map_err(|e| e.to_string())?;
 			let Unparsed::Line(cut) = Unparsed::line(long) else {
 				return Err(format!("not a line: {long}"));
 			};
@@ -298,16 +329,38 @@ mod tests {
 
 	#[test]
 	fn batch_output_frames_binary_bodies() -> TestResult {
-		let mut out: Vec<u8> = format!("{A} blob 3\n").into_bytes();
-		out.extend(b"\n\0\n\n");
-		out.extend(format!("{B} missing\n").into_bytes());
-		let found = parse_batch(&out).map_err(|e| e.to_string())?;
-		let a: Oid = oid(A)?;
-		let (header, body) = *found.get(&a).ok_or("no entry for A")?;
-		assert_eq!((header, body.bytes(&out)), (Header { kind: ObjectKind::Blob, size: 3 }, b"\n\0\n".as_slice()));
-		assert_eq!(found.len(), 1);
-		assert!(parse_batch(format!("{A} blob 9\nab\n").as_bytes()).is_err(), "body cut short");
-		assert!(parse_batch(format!("{A} blob 2\nabX").as_bytes()).is_err(), "no newline after the body");
+		let (a, b): (Oid, Oid) = (oid(A)?, oid(B)?);
+		let out: ArrayString<STACK_TEXT_MAX> = stack_fmt(format_args!("{A} blob 3\n\n\0\n\n"))?;
+		let mut slots: [Slot; 2] = [Some((blob(3), None)), Some((blob(9), None))];
+		parse_batch(out.as_bytes(), &[a, b], &mut slots, 3).map_err(|e| e.to_string())?;
+		let [first, over_cap] = slots;
+		let (header, body) = first.ok_or("no slot for A")?;
+		assert_eq!((header, body.map(|span| return span.bytes(out.as_bytes()))), (blob(3), Some(b"\n\0\n".as_slice())));
+		assert_eq!(over_cap, Some((blob(9), None)), "over the cap: not asked, no body");
+		let bodies: [ArrayString<STACK_TEXT_MAX>; 2] = [stack_fmt(format_args!("{A} blob 3\nab\n"))?, stack_fmt(format_args!("{A} blob 3\nabcX"))?];
+		bodies.iter().for_each(|text| assert!(parse_batch(text.as_bytes(), &[a], &mut [Some((blob(3), None))], 3).is_err(), "{text:?}"));
+		return Ok(());
+	}
+
+	// git answers `--batch` in the order asked. The parser refuses a record for another id, an absent one, or one extra.
+	#[test]
+	fn batch_records_answer_the_asked_slots_in_order() -> TestResult {
+		let (a, b): (Oid, Oid) = (oid(A)?, oid(B)?);
+		let two: ArrayString<STACK_TEXT_MAX> = stack_fmt(format_args!("{A} blob 1\nx\n{B} blob 1\ny\n"))?;
+		let mut slots: [Slot; 2] = [Some((blob(3), None)), Some((blob(3), None))];
+		parse_batch(two.as_bytes(), &[a, b], &mut slots, 3).map_err(|e| e.to_string())?;
+		let bodies: [Option<&[u8]>; 2] = slots.map(|slot| return slot.and_then(|(_, body)| return body).map(|span| return span.bytes(two.as_bytes())));
+		assert_eq!(bodies, [Some(b"x".as_slice()), Some(b"y".as_slice())], "each slot takes its own record, with git's header");
+		assert_eq!(slots.map(|slot| return slot.map(|(h, _)| return h.size)), [Some(1), Some(1)]);
+		let wanted = || -> [Slot; 2] { return [Some((blob(3), None)), Some((blob(3), None))] };
+		assert_eq!(parse_batch(two.as_bytes(), &[b, a], &mut wanted(), 3), Err(Unparsed::Object(b, "answered out of order")));
+		let gone: ArrayString<STACK_TEXT_MAX> = stack_fmt(format_args!("{A} blob 1\nx\n{B} missing\n"))?;
+		assert_eq!(parse_batch(gone.as_bytes(), &[a, b], &mut wanted(), 3), Err(Unparsed::Object(b, "vanished")));
+		let short: ArrayString<STACK_TEXT_MAX> = stack_fmt(format_args!("{A} blob 1\nx\n"))?;
+		assert_eq!(parse_batch(short.as_bytes(), &[a, b], &mut wanted(), 3), Err(Unparsed::Object(b, "vanished")), "output ends early");
+		assert_eq!(parse_batch(two.as_bytes(), &[a], &mut [Some((blob(3), None))], 3), Err(Unparsed::Object(b, "not asked for")));
+		// OFF baseline: with nothing wanted, no output is the whole answer.
+		assert_eq!(parse_batch(b"", &[a], &mut [None], 3), Ok(()));
 		return Ok(());
 	}
 
@@ -315,19 +368,20 @@ mod tests {
 	#[test]
 	fn malformed_batch_and_ls_tree_output_names_what_is_wrong() -> TestResult {
 		let a: Oid = oid(A)?;
-		assert_eq!(parse_batch(format!("{A} blob 3").as_bytes()), Err(Unparsed::Truncated), "a header with no newline");
-		assert_eq!(parse_batch(b"\xff\n"), Err(Unparsed::NotUtf8("batch header")));
-		assert_eq!(parse_batch(b"junk\n"), Err(Unparsed::line("junk")), "a header that is not one");
+		let ask = |out: &[u8]| -> Result<(), Unparsed> { return parse_batch(out, &[a], &mut [Some((blob(3), None))], 3) };
+		assert_eq!(ask(stack_fmt(format_args!("{A} blob 3"))?.as_bytes()), Err(Unparsed::Truncated), "a header with no newline");
+		assert_eq!(ask(b"\xff\n"), Err(Unparsed::NotUtf8("batch header")));
+		assert_eq!(ask(b"junk\n"), Err(Unparsed::line("junk")), "a header that is not one");
 		assert_eq!(parse_batch_check(b"\xff\n", &[a]), Err(Unparsed::NotUtf8("batch-check output")));
-		assert_eq!(parse_batch_check(format!("{A}\n").as_bytes(), &[a]), Err(Unparsed::line(A)), "no type");
+		assert_eq!(parse_batch_check(stack_fmt(format_args!("{A}\n"))?.as_bytes(), &[a]), Err(Unparsed::line(A)), "no type");
 		assert_eq!(parse_ls_tree(b"\xff\0".to_vec()), Err(Unparsed::NotUtf8("ls-tree record")));
-		let records: [String; 6] = [
-			format!("100644 blob {A} 3 path"),
-			format!("1x0644 blob {A} 3\tp"),
-			format!("100644 nope {A} 3\tp"),
-			"100644 blob zz 3\tp".to_owned(),
-			format!("100644 blob {A} 3x\tp"),
-			format!("100644 blob {A}\tp"),
+		let records: [ArrayString<STACK_TEXT_MAX>; 6] = [
+			stack_fmt(format_args!("100644 blob {A} 3 path"))?,
+			stack_fmt(format_args!("1x0644 blob {A} 3\tp"))?,
+			stack_fmt(format_args!("100644 nope {A} 3\tp"))?,
+			stack_fmt(format_args!("100644 blob zz 3\tp"))?,
+			stack_fmt(format_args!("100644 blob {A} 3x\tp"))?,
+			stack_fmt(format_args!("100644 blob {A}\tp"))?,
 		];
 		records.iter().for_each(|record| assert_eq!(parse_ls_tree(format!("{record}\0").into_bytes()), Err(Unparsed::record(record)), "{record}"));
 		return Ok(());
@@ -339,10 +393,11 @@ mod tests {
 		let a: Oid = oid(A)?;
 		let b: Oid = oid(B)?;
 		let parsed: TreeEntries = parse_ls_tree(out.into_bytes()).map_err(|e| e.to_string())?;
-		assert_eq!(parsed.iter().collect::<Vec<TreeEntry<'_>>>(), vec![
+		let want: [TreeEntry<'_>; 2] = [
 			TreeEntry { mode: 0o100_755, kind: ObjectKind::Blob, oid: a, size: Some(12), path: "bin/run" },
 			TreeEntry { mode: 0o040_000, kind: ObjectKind::Tree, oid: b, size: None, path: "src" },
-		]);
+		];
+		assert!(parsed.iter().eq(want), "{parsed:?}");
 		assert!(parse_ls_tree(format!("100644 blob {A}     BAD\tx\0").into_bytes()).is_err(), "git's BAD size");
 		assert!(parse_ls_tree(b"junk\0".to_vec()).is_err());
 		return Ok(());
@@ -390,7 +445,7 @@ mod tests {
 		let absent: Oid = oid(GITLINK_TARGET)?;
 		assert_eq!(read_object(repo.path(), &absent, NO_CAP).map_err(|m| m.reason), Err(MissReason::MissingObject));
 		let found: Objects = objects(repo.path(), GitEnv::NONE, &[absent], NO_CAP).map_err(|e| e.to_string())?;
-		assert_eq!(found.iter().collect::<Vec<_>>(), vec![None]);
+		assert!(found.iter().eq([None]), "{found:?}");
 		return Ok(());
 	}
 
@@ -446,16 +501,16 @@ mod tests {
 		for out in refused_check {
 			assert!(parse_batch_check(out, &oids).is_err(), "batch-check {}", Lossy(out));
 		}
-		let no_body: &str = &format!("{A} blob 1");
+		let no_body: ArrayString<STACK_TEXT_MAX> = stack_fmt(format_args!("{A} blob 1"))?;
 		for out in [no_body.as_bytes(), b"\xff\n"] {
-			assert!(parse_batch(out).is_err(), "batch {}", Lossy(out));
+			assert!(parse_batch(out, &oids, &mut [Some((blob(3), None))], 3).is_err(), "batch {}", Lossy(out));
 		}
 		let (extra_field, no_type) = (format!("100644 blob {A} 1 x\0"), format!("100644 blob {A}\tx\0"));
 		let refused_tree: [&[u8]; 3] = [b"\xff\0", extra_field.as_bytes(), no_type.as_bytes()];
 		for out in refused_tree {
 			assert!(parse_ls_tree(out.to_vec()).is_err(), "ls-tree {}", Lossy(out));
 		}
-		assert_eq!(parse_batch(b"").map_err(|e| e.to_string())?.len(), 0, "no output is no objects");
+		assert_eq!(parse_batch(b"", &oids, &mut [None], 3), Ok(()), "no output is no objects");
 		return Ok(());
 	}
 

@@ -155,8 +155,9 @@ mod tests {
 	// git's answer converts whole up to a SHA-256 oid's length. `oid_hex` refuses longer output and does not cut it.
 	#[test]
 	fn oid_hex_keeps_up_to_64_digits_and_refuses_more() -> TestResult {
-		let longest: String = "ab".repeat(32);
-		let whole: OidHex = ok(oid_hex(&longest), "oid_hex(64 digits)")?;
+		let digits: [[u8; 2]; 32] = [*b"ab"; 32];
+		let longest: &str = str::from_utf8(digits.as_flattened()).map_err(|err| return err.to_string())?;
+		let whole: OidHex = ok(oid_hex(longest), "oid_hex(64 digits)")?;
 		assert_eq!(whole.as_str(), longest);
 		assert!(matches!(oid_hex(&format!("{longest}0")), Err(Cause::NotAnOid(65))));
 		assert_eq!(Cause::NotAnOid(65).to_string(), "printed 65 bytes, more than the 64 hex digits of an object id");

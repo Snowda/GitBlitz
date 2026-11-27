@@ -103,6 +103,16 @@ mod tests {
 		return Ok(scanned.map(|_| return out).map_err(|err| return err.kind()));
 	}
 
+	// Each `(byte, count)` run in turn. An error when the runs do not fill `N` bytes exactly.
+	fn runs<const N: usize>(runs: &[(u8, usize)]) -> TestResult<[u8; N]> {
+		let mut out: [u8; N] = [0; N];
+		let end: usize = runs.iter().try_fold(0_usize, |at: usize, &(byte, count): &(u8, usize)| -> TestResult<usize> {
+			out.get_mut(at..at + count).ok_or_else(|| return format!("runs pass {N} bytes"))?.fill(byte);
+			return Ok(at + count);
+		})?;
+		return if end == N { Ok(out) } else { Err(format!("runs fill {end} of {N} bytes")) };
+	}
+
 	fn lines_of(text: &str) -> String {
 		return text.lines().map(|line: &str| return format!("{line}|")).collect();
 	}
@@ -110,9 +120,10 @@ mod tests {
 	// `str::lines` is the oracle, including lines that straddle a refill of the buffer.
 	#[test]
 	fn lines_match_str_lines() -> TestResult {
-		let long: String = "x".repeat(LINE_MAX - 1);
-		let near: String = format!("{}\n{}\r\n", "a".repeat(LINE_MAX - 5), "b".repeat(LINE_MAX - 2));
-		let texts: [&str; 9] = ["", "\n", "a", "a\n", "a\r\nb\n\nc", "a\rb\r", "\r\n\r\n", &long, &near];
+		let fill: [u8; LINE_MAX - 1] = [b'x'; LINE_MAX - 1];
+		let near: [u8; 2 * LINE_MAX - 4] = runs(&[(b'a', LINE_MAX - 5), (b'\n', 1), (b'b', LINE_MAX - 2), (b'\r', 1), (b'\n', 1)])?;
+		let (long, near): (&str, &str) = (str::from_utf8(&fill).map_err(|e| return e.to_string())?, str::from_utf8(&near).map_err(|e| return e.to_string())?);
+		let texts: [&str; 9] = ["", "\n", "a", "a\n", "a\r\nb\n\nc", "a\rb\r", "\r\n\r\n", long, near];
 		texts.iter().try_for_each(|text: &&str| -> TestResult {
 			assert_eq!(joined(text.as_bytes())?, Ok(lines_of(text)), "{:?}", text.get(..20));
 			return Ok(());
@@ -124,9 +135,11 @@ mod tests {
 
 	#[test]
 	fn a_line_that_fills_the_buffer_is_too_large() -> TestResult {
-		let full: String = "x".repeat(LINE_MAX);
+		let fill: [u8; LINE_MAX] = [b'x'; LINE_MAX];
+		let full: &str = str::from_utf8(&fill).map_err(|e| return e.to_string())?;
 		assert_eq!(joined(format!("ok\n{full}\nok\n").as_bytes())?, Err(ErrorKind::FileTooLarge));
-		assert_eq!(joined(format!("{}\n", "x".repeat(LINE_MAX - 1)).as_bytes())?.map(|s| return s.len()), Ok(LINE_MAX));
+		let short: &str = full.get(1..).unwrap_or_default();
+		assert_eq!(joined(format!("{short}\n").as_bytes())?.map(|s| return s.len()), Ok(LINE_MAX));
 		return Ok(());
 	}
 
