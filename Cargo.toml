@@ -73,7 +73,6 @@ cli = ["dep:serde_json"]
 
 [dependencies]
 arrayvec = { version = "0.7.8", default-features = false }
-thiserror = "2.0.20"
 ignore = { version = "0.4.34", optional = true }
 serde_json = { version = "1.0.154", optional = true }
 foldhash = "0.2.0"

@@ -1,8 +1,8 @@
+use std::error::Error as StdError;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::str::FromStr;
 
 use arrayvec::ArrayString;
-use thiserror::Error as ThisError;
 
 use crate::object_format::ObjectFormat;
 
@@ -19,11 +19,18 @@ const LOW_NIBBLE: u8 = 0x0f;
 pub struct Oid([u8; OID_LEN]);
 
 /// Text that is not 40 hex digits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ThisError)]
-#[error("not a 40-hex-digit object id ({len} bytes)")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OidError {
 	pub len: usize,
 }
+
+impl Display for OidError {
+	fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+		return write!(f, "not a 40-hex-digit object id ({} bytes)", self.len);
+	}
+}
+
+impl StdError for OidError {}
 
 impl Oid {
 	#[must_use]

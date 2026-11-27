@@ -1,10 +1,10 @@
+use std::error::Error as StdError;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::io::{Error as IoError, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 
 use arrayvec::ArrayString;
-use thiserror::Error as ThisError;
 
 use crate::objects::Oid;
 
@@ -44,12 +44,19 @@ pub enum MissReason {
 	Io(ErrorKind),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, ThisError)]
-#[error("{reason:?} at {}", .path.display())]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Miss {
 	pub path: PathBuf,
 	pub reason: MissReason,
 }
+
+impl Display for Miss {
+	fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+		return write!(f, "{:?} at {}", self.reason, self.path.display());
+	}
+}
+
+impl StdError for Miss {}
 
 impl Miss {
 	#[must_use]
@@ -64,30 +71,51 @@ impl Miss {
 }
 
 /// Both the file reader and the `git` fallback failed; [`Cause`] says how git failed.
-#[derive(Debug, ThisError)]
-#[error("`git {}` in {} {cause} (file reader missed: {miss})", .args.join(" "), .dir.display())]
+#[derive(Debug)]
 pub struct Error {
 	pub dir: PathBuf,
 	pub args: &'static [&'static str],
 	pub miss: Miss,
-	#[source]
 	pub cause: Cause,
 }
 
-#[derive(Debug, ThisError)]
+impl Display for Error {
+	fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+		f.write_str("`git ")?;
+		self.args.iter().enumerate().try_for_each(|(at, arg): (usize, &&str)| {
+			return if at == 0 { f.write_str(arg) } else { write!(f, " {arg}") };
+		})?;
+		return write!(f, "` in {} {} (file reader missed: {})", self.dir.display(), self.cause, self.miss);
+	}
+}
+
+impl StdError for Error {}
+
+#[derive(Debug)]
 pub enum Cause {
-	#[error("could not start: {0}")]
 	Spawn(IoError),
-	#[error("exited {status}: {stderr}")]
 	Exit { status: ExitStatus, stderr: String },
-	#[error("printed non-UTF-8 output")]
 	NotUtf8,
-	#[error("printed {len} bytes, more than the {max} hex digits of an object id", len = .0, max = crate::OID_HEX_MAX)]
 	NotAnOid(usize),
 	// Boxed so the excerpt does not widen every `Result<_, Error>`.
-	#[error("printed output GitBlitz does not parse: {0}")]
 	Unparsed(Box<Unparsed>),
 }
+
+impl Display for Cause {
+	fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+		return match self {
+			Self::Spawn(err) => write!(f, "could not start: {err}"),
+			Self::Exit { status, stderr } => write!(f, "exited {status}: {stderr}"),
+			Self::NotUtf8 => f.write_str("printed non-UTF-8 output"),
+			Self::NotAnOid(len) => {
+				write!(f, "printed {len} bytes, more than the {} hex digits of an object id", crate::OID_HEX_MAX)
+			}
+			Self::Unparsed(unparsed) => write!(f, "printed output GitBlitz does not parse: {unparsed}"),
+		};
+	}
+}
+
+impl StdError for Cause {}
 
 /// The most bytes of a bad line or record that [`Unparsed`] keeps; a longer one ends in `…`.
 pub const EXCERPT_MAX: usize = 120;
@@ -139,4 +167,44 @@ fn excerpt(text: &str) -> ArrayString<EXCERPT_MAX> {
 	let mut cut: ArrayString<EXCERPT_MAX> = ArrayString::from(text.get(..end).unwrap_or_default()).unwrap_or_default();
 	cut.push(ELLIPSIS);
 	return cut;
+}
+
+#[cfg(test)]
+mod tests {
+	use std::io::{Error as IoError, ErrorKind};
+	use std::path::Path;
+	use std::process::ExitStatus;
+
+	use super::{Cause, Error, Miss, MissReason, Unparsed};
+
+	#[cfg(windows)]
+	fn status() -> ExitStatus {
+		use std::os::windows::process::ExitStatusExt;
+		return ExitStatus::from_raw(1);
+	}
+
+	#[cfg(unix)]
+	fn status() -> ExitStatus {
+		use std::os::unix::process::ExitStatusExt;
+		return ExitStatus::from_raw(1 << 8);
+	}
+
+	#[test]
+	fn messages_name_every_part() {
+		let dir: &Path = Path::new("repo");
+		let miss: Miss = Miss::new(Path::new("repo/.git"), MissReason::Io(ErrorKind::NotFound));
+		assert_eq!(miss.to_string(), "Io(NotFound) at repo/.git");
+		let spawn: Cause = Cause::Spawn(IoError::new(ErrorKind::NotFound, "no git"));
+		assert_eq!(spawn.to_string(), "could not start: no git");
+		let exit: Cause = Cause::Exit { status: status(), stderr: "boom".to_owned() };
+		assert_eq!(exit.to_string(), format!("exited {}: boom", status()));
+		assert_eq!(Cause::NotUtf8.to_string(), "printed non-UTF-8 output");
+		let unparsed: Cause = Cause::Unparsed(Box::new(Unparsed::Truncated));
+		assert_eq!(unparsed.to_string(), "printed output GitBlitz does not parse: truncated batch header");
+		let err: Error = Error { dir: dir.to_path_buf(), args: &["rev-parse", "--git-dir"], miss, cause: Cause::NotUtf8 };
+		let want: &str = "`git rev-parse --git-dir` in repo printed non-UTF-8 output (file reader missed: Io(NotFound) at repo/.git)";
+		assert_eq!(err.to_string(), want);
+		let bare: Error = Error { args: &[], ..err };
+		assert_eq!(bare.to_string(), "`git ` in repo printed non-UTF-8 output (file reader missed: Io(NotFound) at repo/.git)");
+	}
 }
