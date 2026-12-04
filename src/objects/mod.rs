@@ -279,7 +279,7 @@ mod tests {
 		TreeEntry,
 	};
 	use crate::error::{Miss, MissReason};
-	use crate::refs::OidHex;
+	use crate::object_format::OidHex;
 	use crate::testrepo::{expect_err, git, git_bytes, new_repo, rev, TestResult};
 
 	#[test]

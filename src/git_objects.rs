@@ -14,7 +14,6 @@ use crate::span::Span;
 const BATCH_CHECK_ARGS: &[&str] = &["cat-file", "--batch-check"];
 const BATCH_ARGS: &[&str] = &["cat-file", "--batch"];
 const LS_TREE_ARGS: &[&str] = &["ls-tree", "--full-tree", "-l", "-z"];
-const MISSING: &str = "missing";
 const NO_SIZE: &str = "-";
 const OCTAL: u32 = 8;
 const OID_LINE_LEN: usize = OID_HEX_LEN + 1;
@@ -112,7 +111,22 @@ impl<'o, I: Iterator<Item = &'o Oid>> Read for OidLines<I> {
 	}
 }
 
-// One `<oid> <type> <size>` line per asked id, in order, or `<oid>` then [`MISSING`] for an absent one.
+/// The second field of a batch header: the object's type, or git's word for an absent id.
+enum Answer {
+	Missing,
+	Found(ObjectKind),
+}
+
+impl Answer {
+	fn from_name(name: &str) -> Option<Self> {
+		return match name {
+			"missing" => Some(Self::Missing),
+			kind => ObjectKind::from_name(kind.as_bytes()).map(Self::Found),
+		};
+	}
+}
+
+// One `<oid> <type> <size>` line per asked id, in order, or `<oid> missing` for an absent one.
 // Each found slot has no body yet.
 fn parse_batch_check(out: &[u8], oids: &[Oid]) -> Result<Vec<Slot>, Unparsed> {
 	let text: &str = str::from_utf8(out).map_err(|_| return Unparsed::NotUtf8("batch-check output"))?;
@@ -128,11 +142,10 @@ fn parse_batch_header(line: &str) -> Result<(Oid, Option<Header>), Unparsed> {
 	let bad = || return Unparsed::line(line);
 	let mut fields = line.split(' ');
 	let oid: Oid = fields.next().and_then(|hex| return Oid::parse(hex).ok()).ok_or_else(bad)?;
-	let kind: &str = fields.next().ok_or_else(bad)?;
-	if kind == MISSING {
-		return Ok((oid, None));
-	}
-	let kind: ObjectKind = ObjectKind::from_name(kind.as_bytes()).ok_or_else(bad)?;
+	let kind: ObjectKind = match fields.next().and_then(Answer::from_name).ok_or_else(bad)? {
+		Answer::Missing => return Ok((oid, None)),
+		Answer::Found(kind) => kind,
+	};
 	let size: u64 = fields.next().and_then(|n| return n.parse().ok()).ok_or_else(bad)?;
 	return Ok((oid, Some(Header { kind, size })));
 }
@@ -231,7 +244,7 @@ mod tests {
 		batch_text, commit_all, every_mode_repo, git_ls_tree, history_repo, ls_tree_text, oid, oid_lines, put, GITLINK_TARGET, NO_CAP,
 	};
 	use crate::objects::{read_object, read_objects, read_tree_entries, Header, Object, ObjectKind, ObjectRef, Objects, Oid, Slot, TreeEntries, TreeEntry};
-	use crate::refs::OidHex;
+	use crate::object_format::OidHex;
 	use crate::testrepo::{expect_err, git, git_bytes, new_repo, rev, stack_fmt, Lossy, TestResult, STACK_TEXT_MAX};
 
 	const A: &str = "0123456789abcdef0123456789abcdef01234567";

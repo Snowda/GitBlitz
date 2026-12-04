@@ -1,5 +1,6 @@
 //! A `.pack` beside its `.idx`: the 12-byte header, entry headers, and the zlib data after each.
 
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Error as IoError;
 use std::path::{Path, PathBuf};
@@ -32,6 +33,31 @@ const REF_DELTA: u8 = 7;
 pub const ENTRY_HEADER_MAX: usize = 10 + OID_LEN;
 // Deflate expands at most 1032:1, so a size past that for the bytes left is a lie, refused before allocating.
 const DEFLATE_MAX_RATIO: u64 = 1032;
+
+/// One of the two files that make a pack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackFile {
+	Idx,
+	Pack,
+}
+
+impl PackFile {
+	/// The extension git gives this file.
+	#[must_use]
+	pub const fn extension(self) -> &'static str {
+		return match self {
+			Self::Idx => "idx",
+			Self::Pack => "pack",
+		};
+	}
+
+	/// The file `path`'s extension names.
+	#[must_use]
+	pub fn of(path: &Path) -> Option<Self> {
+		let extension: &OsStr = path.extension()?;
+		return [Self::Idx, Self::Pack].into_iter().find(|file| return extension == file.extension());
+	}
+}
 
 /// What a pack entry holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,8 +137,8 @@ pub struct Pack {
 impl Pack {
 	/// Opens the pack beside `idx`, checking its version, object count and checksum against the index.
 	pub fn open(idx: Idx) -> Result<Self, Miss> {
-		let path: PathBuf = idx.path().with_extension("pack");
-		let io = |err: IoError| -> Miss { return Miss::io(&path, &err) };
+		let path: PathBuf = idx.path().with_extension(PackFile::Pack.extension());
+		let io =|err: IoError| -> Miss { return Miss::io(&path, &err) };
 		let file: File = File::open(&path).map_err(io)?;
 		let len: u64 = file.metadata().map_err(io)?.len();
 		if len < HEADER_LEN + TRAILER_LEN {
@@ -170,7 +196,7 @@ mod tests {
 
 	use tempfile::{tempdir, TempDir};
 
-	use super::{entry_header, BadEntry, EntryHeader, EntryKind, Pack, HEADER_LEN, TRAILER_LEN};
+	use super::{entry_header, BadEntry, EntryHeader, EntryKind, Pack, PackFile, HEADER_LEN, TRAILER_LEN};
 	use crate::error::MissReason;
 	use crate::objects::fixture::{entry_head, PackBuilder, BLOB};
 	use crate::objects::idx::Idx;
@@ -194,6 +220,14 @@ mod tests {
 		}
 		let idx: Idx = Idx::open(&idx_path).map_err(|m| format!("idx: {m}"))?;
 		return Ok(Pack::open(idx).err().map(|m| m.reason));
+	}
+
+	#[test]
+	fn a_pack_file_is_named_by_its_exact_extension() {
+		let named = |name: &str| -> Option<PackFile> { return PackFile::of(&PathBuf::from(name)) };
+		assert_eq!([named("pack-x.idx"), named("pack-x.pack")], [Some(PackFile::Idx), Some(PackFile::Pack)]);
+		assert_eq!([named("pack-x.rev"), named("pack-x.IDX"), named("idx"), named("pack-x.idx.tmp")], [None; 4]);
+		assert_eq!(PathBuf::from("pack-x.idx").with_extension(PackFile::Pack.extension()), PathBuf::from("pack-x.pack"));
 	}
 
 	#[test]

@@ -2,13 +2,11 @@ use std::io::{Error as IoError, ErrorKind};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
-use arrayvec::ArrayString;
-
 use crate::config::{self, RepoConfig, CONFIG_FILE};
 use crate::discover::{locate, no_head, HEAD_FILE};
 use crate::error::{Miss, MissReason};
 use crate::lines::scan_text_lines;
-use crate::object_format::ObjectFormat;
+use crate::object_format::{ObjectFormat, OidHex};
 use crate::small_file::{read_small, SmallBuf, SMALL_FILE_MAX};
 
 const SYMREF_PREFIX: &str = "ref: ";
@@ -16,11 +14,6 @@ const BRANCH_PREFIX: &str = "refs/heads/";
 const COMMONDIR_FILE: &str = "commondir";
 const PACKED_REFS_FILE: &str = "packed-refs";
 const LOCK_SUFFIX: &str = ".lock";
-/// Hex digits in a SHA-256 object id, the longest oid git prints.
-pub const OID_HEX_MAX: usize = ObjectFormat::Sha256.hex_len();
-
-/// A commit id in hex, held inline: 40 digits, or 64 in a SHA-256 repo.
-pub type OidHex = ArrayString<OID_HEX_MAX>;
 
 /// HEAD's commit id from `HEAD`, the loose branch ref or `packed-refs`, without spawning `git`: 40 hex, or 64
 /// when the config selects SHA-256.

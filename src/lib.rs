@@ -38,7 +38,8 @@ pub use objects::{
 	read_object, read_object_header, read_objects, read_tree_entries, read_tree_entry, Header, Object, ObjectKind, ObjectRef,
 	Objects, Oid, OidError, TreeEntries, TreeEntry,
 };
-pub use refs::{read_head, OidHex, OID_HEX_MAX};
+pub use object_format::{OidHex, OID_HEX_MAX};
+pub use refs::read_head;
 #[cfg(feature = "list")]
 pub use file_list::FileList;
 #[cfg(feature = "list")]

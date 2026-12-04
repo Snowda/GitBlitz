@@ -12,13 +12,11 @@ use super::idx::Idx;
 use super::kind::{Header, Object, ObjectKind};
 use super::loose::{self, Loose};
 use super::oid::Oid;
-use super::pack::{EntryKind, Pack};
+use super::pack::{EntryKind, Pack, PackFile};
 use super::zlib::{inflate, inflate_exact_append, Fill, InflateError, Input};
 use crate::error::{Miss, MissReason};
 
 const PACK_DIR: &str = "pack";
-const IDX_EXTENSION: &str = "idx";
-const PACK_EXTENSION: &str = "pack";
 const ALTERNATES: &str = "info/alternates";
 /// Longest delta chain followed: git caps `pack.depth` at 4095, so a longer chain is a cycle or corruption.
 pub const MAX_CHAIN: usize = 4096;
@@ -251,8 +249,8 @@ impl Store {
 }
 
 fn is_pack_index(path: &Path) -> bool {
-	let is_idx: bool = path.extension().is_some_and(|ext| return ext == IDX_EXTENSION);
-	return is_idx && path.with_extension(PACK_EXTENSION).is_file();
+	let is_idx: bool = PackFile::of(path) == Some(PackFile::Idx);
+	return is_idx && path.with_extension(PackFile::Pack.extension()).is_file();
 }
 
 #[cfg(test)]

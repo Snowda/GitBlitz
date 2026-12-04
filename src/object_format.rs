@@ -1,3 +1,10 @@
+use arrayvec::ArrayString;
+
+pub const OID_HEX_MAX: usize = ObjectFormat::Sha256.hex_len();
+
+/// A commit id in hex, held inline: 40 digits, or 64 in a SHA-256 repo.
+pub type OidHex = ArrayString<OID_HEX_MAX>;
+
 /// The hash git names objects with, as `extensions.objectFormat` sets it (SHA-1 when unset).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectFormat {

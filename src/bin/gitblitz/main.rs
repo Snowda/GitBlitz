@@ -1,6 +1,7 @@
 //! `gitblitz <git-dir|head> [DIR]`: `git rev-parse --absolute-git-dir` / `HEAD` from the `.git` files, git as fallback.
 //! `gitblitz hook <mark|clear> --flag NAME` and `gitblitz gate --flag NAME -- <cmd>...`: edit-marker hooks without a shell.
 //! The caller sets every marker name, rule and input. The CLI reads stdin only when an input is a `--*-from` payload field.
+//! A gated command gets the payload `gate` read on its stdin (empty when it read none), then end of input.
 //! Exit 1 on failure, 2 on bad usage. `gate` exits with its command's code, or 0 when it skips.
 
 mod hook;
@@ -11,11 +12,12 @@ use std::ffi::{OsStr, OsString};
 use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitCode, ExitStatus, Stdio};
+use std::thread;
 
 use gitblitz::GitEnv;
 use hook::{Flag, Verdict};
-use payload::WrongType;
+use payload::{Payload, WrongType};
 use serde_json::Value;
 
 const USAGE: &str = "usage: gitblitz <git-dir|head> [DIR] \
@@ -265,15 +267,15 @@ fn run(args: &[OsString], stdin: &mut impl Read, out: &mut impl Write, err: &mut
 
 // Reads stdin only when an input is a payload field, so a caller with plain arguments sends nothing.
 fn hook(dir: Source<'_>, action: HookAction<'_>, cwd: &Path, stdin: &mut impl Read, err: &mut impl Write) -> Exit {
-	let payload: Value = if matches!(dir, Source::Field(_)) || action.needs_payload() {
+	let payload: Payload = if matches!(dir, Source::Field(_)) || action.needs_payload() {
 		match payload::read(stdin) {
 			Ok(payload) => payload,
 			Err(e) => return emit(err, format!("gitblitz: reading the hook payload: {e}"), Exit::Failure),
 		}
 	} else {
-		Value::Null
+		Payload::EMPTY
 	};
-	return match resolve(dir, &payload) {
+	return match resolve(dir, &payload.value) {
 		Ok(dir) => on_hook(action, dir.map_or(cwd, Path::new), &payload, err),
 		Err(e) => emit(err, format!("gitblitz: {e}"), Exit::Failure),
 	};
@@ -309,18 +311,18 @@ fn reply(answer: Result<impl Display, impl Display>, out: &mut impl Write, err: 
 	};
 }
 
-fn on_hook(action: HookAction<'_>, dir: &Path, payload: &Value, err: &mut impl Write) -> Exit {
+fn on_hook(action: HookAction<'_>, dir: &Path, payload: &Payload, err: &mut impl Write) -> Exit {
 	let done: Result<(), io::Error> = match action {
-		HookAction::Mark { flag, suffixes, path } => match resolve(path, payload) {
+		HookAction::Mark { flag, suffixes, path } => match resolve(path, &payload.value) {
 			Ok(edited) => hook::mark(dir, edited, flag, suffixes.iter(), git_dir_of).map(drop),
 			Err(e) => return emit(err, format!("gitblitz: {e}"), Exit::Failure),
 		},
 		HookAction::Clear { flag } => hook::clear(dir, flag, git_dir_of).map(drop),
 		HookAction::Gate { flag, required, skip_if, program, args } => {
-			return match skip_if.map_or(Ok(false), |field: &str| return payload::truth(payload, field)) {
+			return match skip_if.map_or(Ok(false), |field: &str| return payload::truth(&payload.value, field)) {
 				Ok(true) => Exit::Success,
 				Ok(false) => match hook::gate(dir, flag, required.iter(), git_dir_of) {
-					Verdict::Run => run_gated(program, args, dir, err),
+					Verdict::Run => run_gated(program, args, dir, &payload.text, err),
 					Verdict::Skip(_) => Exit::Success,
 				},
 				Err(e) => emit(err, format!("gitblitz: {e}"), Exit::Failure),
@@ -333,15 +335,23 @@ fn on_hook(action: HookAction<'_>, dir: &Path, payload: &Value, err: &mut impl W
 	};
 }
 
-// Without the gate binary there is nothing to gate. A null stdin means the command cannot block on input.
-fn run_gated(program: &OsStr, args: &[OsString], dir: &Path, err: &mut impl Write) -> Exit {
-	let spawned: Result<ExitStatus, io::Error> =
-		Command::new(program).args(args).current_dir(dir).stdin(Stdio::null()).status();
-	return match spawned {
+// Without the gate binary there is nothing to gate. The command gets the payload, then end of input, so it cannot block.
+fn run_gated(program: &OsStr, args: &[OsString], dir: &Path, payload: &str, err: &mut impl Write) -> Exit {
+	return match spawn_with_input(Command::new(program).args(args).current_dir(dir), payload) {
 		Ok(status) => status.code().and_then(|code: i32| return u8::try_from(code).ok()).map_or(Exit::Failure, Exit::Gated),
 		Err(e) if e.kind() == io::ErrorKind::NotFound => Exit::Success,
 		Err(e) => emit(err, format!("gitblitz: starting {}: {e}", Path::new(program).display()), Exit::Failure),
 	};
+}
+
+// A second thread writes `input`, so a command that never reads it cannot stall the wait. The write error then has no effect.
+fn spawn_with_input(command: &mut Command, input: &str) -> io::Result<ExitStatus> {
+	let mut child: Child = command.stdin(Stdio::piped()).spawn()?;
+	let mut stdin: ChildStdin = child.stdin.take().ok_or_else(|| return io::Error::other("stdin not piped"))?;
+	return thread::scope(|scope| {
+		scope.spawn(move || return stdin.write_all(input.as_bytes()));
+		return child.wait();
+	});
 }
 
 fn emit(sink: &mut impl Write, line: impl Display, exit: Exit) -> Exit {
@@ -361,9 +371,9 @@ fn main() -> ExitCode {
 mod tests {
 	use std::ffi::{OsStr, OsString};
 	use std::fs;
-	use std::io::{self, Cursor, Read};
+	use std::io::{self, Cursor, Read, Write};
 	use std::path::{Path, PathBuf};
-	use std::process::{Command, Output};
+	use std::process::{Child, ChildStdin, Command, Output, Stdio};
 
 	use arrayvec::{ArrayString, ArrayVec};
 	use tempfile::TempDir;
@@ -425,6 +435,16 @@ mod tests {
 		};
 		assert!(out.status.success());
 		return Ok(dir);
+	}
+
+	// git's output for `args` with `input` on stdin. The input is small, so one write cannot stall.
+	fn git_with_input(dir: &Path, args: &[&str], input: &str) -> TestResult<Output> {
+		let mut child: Child =
+			Command::new("git").args(args).current_dir(dir).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().map_err(|err| format!("git {args:?}: {err:?}"))?;
+		let mut stdin: ChildStdin = child.stdin.take().ok_or("stdin not piped")?;
+		stdin.write_all(input.as_bytes()).map_err(|err| format!("git {args:?} stdin: {err:?}"))?;
+		drop(stdin);
+		return child.wait_with_output().map_err(|err| format!("git {args:?}: {err:?}"));
 	}
 
 	fn capture() -> Capture {
@@ -828,6 +848,33 @@ mod tests {
 			assert_eq!((code, err.trim_end()), (Exit::Failure, *want), "{stdin}");
 			return Ok(());
 		});
+	}
+
+	// git stores the stdin it got as a blob, so the blob's bytes are what the gated command read.
+	#[test]
+	fn the_gated_command_reads_the_payload_byte_for_byte() -> TestResult {
+		let repo: TempDir = git_init()?;
+		fs::write(repo.path().join("Cargo.toml"), "").map_err(|err| format!("write Cargo.toml: {err:?}"))?;
+		fs::write(repo.path().join(".git").join(NAME), "").map_err(|err| format!("write marker: {err:?}"))?;
+		let stop: String = payload(repo.path(), r#","session_id":"S-1""#);
+		assert_eq!(call_with(&gate_args(&["git", "hash-object", "-w", "--stdin"])?, &format!("\u{feff}{stop}"))?.0, Exit::Gated(0));
+		let want: Output = git_with_input(repo.path(), &["hash-object", "--stdin"], &stop)?;
+		let oid: &str = str::from_utf8(&want.stdout).map_err(|e| e.to_string())?.trim();
+		let stored: Output = Command::new("git").args(["cat-file", "blob", oid]).current_dir(repo.path()).output().map_err(|err| format!("git cat-file: {err:?}"))?;
+		assert!(stored.status.success(), "the gate stored no blob {oid}: {}", stored.stderr.escape_ascii());
+		assert_eq!(str::from_utf8(&stored.stdout).map_err(|e| e.to_string())?, stop, "the bytes after the BOM, unchanged");
+		return Ok(());
+	}
+
+	// The command never reads its stdin, and the payload is larger than any pipe buffer.
+	#[test]
+	fn a_command_that_ignores_a_large_payload_still_finishes() -> TestResult {
+		let repo: TempDir = git_init()?;
+		fs::write(repo.path().join("Cargo.toml"), "").map_err(|err| format!("write Cargo.toml: {err:?}"))?;
+		fs::write(repo.path().join(".git").join(NAME), "").map_err(|err| format!("write marker: {err:?}"))?;
+		let large: String = payload(repo.path(), &format!(r#","pad":"{}""#, "x".repeat(4 << 20)));
+		assert_eq!(call_with(&gate_args(&["git", "--version"])?, &large)?.0, Exit::Gated(0));
+		return Ok(());
 	}
 
 	// The numbers the module doc promises: 0 ok, 1 failure, 2 usage, a gated command's code as is.

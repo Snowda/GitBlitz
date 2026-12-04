@@ -13,7 +13,7 @@ use tempfile::TempDir;
 use crate::fallback::trim_in_place;
 use crate::isolating_config::ISOLATING_CONFIG;
 use crate::object_format::ObjectFormat;
-use crate::refs::OidHex;
+use crate::object_format::OidHex;
 
 /// A test's outcome: the error is the message the failed assertion prints.
 pub type TestResult<T = ()> = Result<T, String>;

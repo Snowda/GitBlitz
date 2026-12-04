@@ -6,6 +6,7 @@ use std::process::ExitStatus;
 
 use arrayvec::ArrayString;
 
+use crate::object_format::OID_HEX_MAX;
 use crate::objects::Oid;
 
 /// Why the file path declined to answer; each one sends [`crate::git_dir`]/[`crate::head`] to `git`.
@@ -108,7 +109,7 @@ impl Display for Cause {
 			Self::Exit { status, stderr } => write!(f, "exited {status}: {stderr}"),
 			Self::NotUtf8 => f.write_str("printed non-UTF-8 output"),
 			Self::NotAnOid(len) => {
-				write!(f, "printed {len} bytes, more than the {} hex digits of an object id", crate::OID_HEX_MAX)
+				write!(f, "printed {len} bytes, more than the {} hex digits of an object id", OID_HEX_MAX)
 			}
 			Self::Unparsed(unparsed) => write!(f, "printed output GitBlitz does not parse: {unparsed}"),
 		};

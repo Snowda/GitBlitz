@@ -7,16 +7,28 @@ use serde_json::Value;
 
 const BOM: char = '\u{feff}';
 
+/// The payload as read, without a BOM, and parsed. A gate gives `text` to its command unchanged.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Payload {
+	pub text: String,
+	pub value: Value,
+}
+
+impl Payload {
+	pub const EMPTY: Self = Self { text: String::new(), value: Value::Null };
+}
+
 /// The whole payload; empty stdin is `Null`, so every field in it is absent.
-pub fn read(stdin: &mut impl Read) -> Result<Value, io::Error> {
+pub fn read(stdin: &mut impl Read) -> Result<Payload, io::Error> {
 	let mut text: String = String::new();
 	stdin.read_to_string(&mut text)?;
 	// PowerShell 5.1 can put a UTF-8 BOM before piped text, and serde_json rejects a BOM.
-	let json: &str = text.trim_start_matches(BOM);
+	let json: String = text.trim_start_matches(BOM).to_owned();
 	if json.trim().is_empty() {
-		return Ok(Value::Null);
+		return Ok(Payload { text: json, value: Value::Null });
 	}
-	return serde_json::from_str(json).map_err(io::Error::from);
+	let value: Value = serde_json::from_str(&json).map_err(io::Error::from)?;
+	return Ok(Payload { text: json, value });
 }
 
 /// Whether `pointer` is a JSON pointer into the payload, not the whole document.
@@ -58,15 +70,15 @@ pub fn truth<'p>(payload: &Value, pointer: &'p str) -> Result<bool, WrongType<'p
 mod tests {
 	use serde_json::{json, Value};
 
-	use super::{is_pointer, read, text, truth, WrongType};
+	use super::{is_pointer, read, text, truth, Payload, WrongType};
 	use crate::TestResult;
 
 	#[test]
 	fn empty_or_bom_only_stdin_is_null_and_a_bom_before_json_is_dropped() -> TestResult {
 		let read_str = |input: &str| return read(&mut input.as_bytes()).map_err(|err| format!("read {input:?}: {err:?}"));
-		assert_eq!(read_str("")?, Value::Null);
-		assert_eq!(read_str("\u{feff} \n")?, Value::Null);
-		assert_eq!(read_str("\u{feff}{\"a\":1}")?, json!({"a": 1}));
+		assert_eq!(read_str("")?, Payload::EMPTY);
+		assert_eq!(read_str("\u{feff} \n")?.value, Value::Null);
+		assert_eq!(read_str("\u{feff}{\"a\":1}")?, Payload { text: "{\"a\":1}".to_owned(), value: json!({"a": 1}) });
 		assert!(read(&mut "{not json".as_bytes()).is_err());
 		return Ok(());
 	}
