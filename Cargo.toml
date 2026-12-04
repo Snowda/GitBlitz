@@ -56,7 +56,7 @@ unreachable = "deny"
 
 [package]
 name = "gitblitz"
-version = "0.2.0"
+version = "0.2.1"
 authors = ["Conor Forde"]
 rust-version = "1.100.0"
 edition = "2024"
@@ -73,7 +73,7 @@ cli = ["dep:serde_json"]
 
 [dependencies]
 arrayvec = { version = "0.7.8", default-features = false }
-ignore = { version = "0.4.34", optional = true }
+ignore = { version = "0.4.35", optional = true }
 serde_json = { version = "1.0.154", optional = true }
 foldhash = "0.2.0"
 # Pure-Rust zlib (`forbid(unsafe_code)`) for loose objects and pack entries.
